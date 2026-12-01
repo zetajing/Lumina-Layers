@@ -13,6 +13,7 @@ vi.mock("../../utils/clientLog", () => ({
 import { postClientLog } from "../../utils/clientLog";
 import { useActionHistoryStore } from "../../stores/actionHistoryStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { createAsyncJobAdapter } from "../asyncJobAdapter";
 import apiClient, {
   apiErrorToVisibleMessage,
   assertResourceDownloadAvailable,
@@ -26,6 +27,27 @@ const jsonHeaders = {
 };
 
 describe("apiClient", () => {
+  it("puts the background task ID in the visible error, ticket prompt and diagnostic log", async () => {
+    useErrorTicketPromptStore.getState()._resetForTests();
+    let poll = 0;
+    apiClient.defaults.adapter = createAsyncJobAdapter(async config => ({
+      config, statusText: "", request: {},
+      ...(poll++ === 0
+        ? { status: 202, data: { job_id: "background-job" }, headers: { "x-request-id": "origin-task" } }
+        : { status: 500, data: { detail: "Internal server error" }, headers: { "x-request-id": "origin-task" } }),
+    }));
+    const error = await apiClient.post("/extractor/async-probe", {}, { headers: { "X-Lumina-Async": "1" } }).catch(e => e);
+    expect(poll).toBe(2);
+    expect(apiErrorToVisibleMessage(error)).toContain("origin-task");
+    expect(useErrorTicketPromptStore.getState().pending).toMatchObject({
+      path: "/extractor/async-probe", requestId: "origin-task", statusCode: 500,
+    });
+    expect(postClientLog).toHaveBeenCalledWith("api: request failed", expect.objectContaining({
+      details: expect.objectContaining({ request_id: "origin-task", status_code: 500 }),
+    }));
+    useErrorTicketPromptStore.getState()._resetForTests();
+  });
+
   it("keeps best-effort old-session cleanup failures out of the foreground ticket prompt", async () => {
     useErrorTicketPromptStore.getState()._resetForTests();
     const adapter = vi.fn(async (config) => {
@@ -200,6 +222,30 @@ describe("apiClient", () => {
         "The image could not be read. Check that the file is not damaged, then re-export it as PNG, JPEG, or WebP and upload it again.",
     },
     {
+      code: "preview_cache_insufficient_storage",
+      status: 507,
+      language: "en" as const,
+      expected: "There is not enough disk space for the preview cache. Free up space on the drive that stores temporary files and try again.",
+    },
+    {
+      code: "preview_cache_insufficient_storage",
+      status: 507,
+      language: "zh" as const,
+      expected: "预览缓存所在磁盘空间不足。请在该磁盘释放空间后重试。",
+    },
+    {
+      code: "preview_cache_short_write",
+      status: 507,
+      language: "zh" as const,
+      expected: "预览缓存未能写完。请检查临时目录所在磁盘的可用空间、配额及目录的写入权限，然后重试。",
+    },
+    {
+      code: "preview_cache_short_write",
+      status: 507,
+      language: "en" as const,
+      expected: "The preview cache could not be written in full. Check free space, disk quota, and write access to the temporary directory, then try again.",
+    },
+    {
       code: "source_image_unreadable",
       status: 422,
       language: "zh" as const,
@@ -359,6 +405,34 @@ describe("apiClient", () => {
       expect(rejected.response.data.detail).toEqual(detail);
     },
   );
+
+  it.each([
+    {
+      language: "zh" as const,
+      expected: "所选 3MF 模板的喷头分配不完整。请在 Bambu Studio 中为每种耗材指定喷头，或选择自动耗材分组，然后保存并重新导入模板。",
+    },
+    {
+      language: "en" as const,
+      expected: "The selected 3MF template has incomplete nozzle assignments. In Bambu Studio, assign every material to a nozzle or choose automatic material grouping, then save and import the template again.",
+    },
+  ])("explains incomplete template nozzle assignments in $language", async ({ language, expected }) => {
+    useSettingsStore.setState({ language });
+    const detail = {
+      code: "template_material_mapping", field: "filament_nozzle_map",
+      material_count: 8, value_count: 7, mapping_mode: "Manual",
+      message: "Server fallback for older clients.",
+    };
+    const error = Object.assign(new Error("Request failed with status code 422"), {
+      config: { method: "post", url: "/convert/generate" },
+      response: { status: 422, data: { detail } },
+    });
+    apiClient.defaults.adapter = vi.fn().mockRejectedValueOnce(error);
+
+    const rejected = await apiClient.post("/convert/generate", {}).catch((err) => err);
+
+    expect(rejected.message).toBe(expected);
+    expect(rejected.response.data.detail).toEqual(detail);
+  });
 
   it("keeps the server capacity message when slot counts are unavailable", async () => {
     const fallback = "Choose a template with enough material slots.";
@@ -553,6 +627,11 @@ describe("apiClient", () => {
     ).toBe("Vectorizer dependency missing");
   });
 
+  it("explains how to retry blocked account and source requests on the local Studio page", () => {
+    const error = {response: {status: 403, data: {detail: "Open the contribution dialog in Lumina Studio."}}};
+    expect(apiErrorToVisibleMessage(error)).toMatch(/localhost.*127\.0\.0\.1/);
+  });
+
   it("normalizes bare network and timeout errors for visible UI callers", () => {
     for (const error of [
       new Error("Network Error"),
@@ -623,8 +702,97 @@ describe("apiClient", () => {
       await expect(downloadResourceBlob("/api/files/missing")).rejects.toThrow(
         "The requested resource was not found or has expired.",
       );
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it.each(["connection", "body"])("recovers the complete SVG after an interrupted %s on GET", async (failure) => {
+    const url = "/api/files/vectorized.svg?download=1";
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1"/></svg>';
+    const options: RequestInit = Object.freeze({
+      method: "get",
+      credentials: "include",
+      headers: Object.freeze({ Accept: "image/svg+xml", Authorization: "Bearer test-only" }),
+      signal: new AbortController().signal,
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      if (failure === "connection") {
+        fetchSpy.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      } else {
+        const interrupted = new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(new TextEncoder().encode(svg.slice(0, 24))); },
+          pull(controller) { controller.error(new TypeError("terminated")); },
+        });
+        fetchSpy.mockResolvedValueOnce(new Response(interrupted, { headers: { "Content-Type": "image/svg+xml" } }));
+      }
+      fetchSpy.mockResolvedValueOnce(new Response(svg, { headers: { "Content-Type": "image/svg+xml" } }));
+      const blob = await downloadResourceBlob(url, options);
+      expect(await blob.text()).toBe(svg);
+      expect(blob.type).toBe("image/svg+xml");
+      expect(fetchSpy.mock.calls).toEqual([[url, options], [url, options]]);
+      expect(postClientLog).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("propagates a cancellation during body transfer without another GET or a failure report", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Preview closed", "AbortError");
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) { stream.enqueue(Uint8Array.of(60, 115)); },
+      pull(stream) { controller.abort(reason); stream.error(reason); },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(body));
+    try {
+      await expect(downloadResourceBlob("/api/files/svg", { signal: controller.signal })).rejects.toBe(reason);
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      expect(postClientLog).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("does not replay a mutation supplied through the request options", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
+    try {
+      await expect(downloadResourceBlob("/api/example", { method: "POST", body: "example" })).rejects.toThrow();
+      expect(fetchSpy).toHaveBeenCalledOnce();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("rejects invalid request options without repeating the fetch", async () => {
+    const nativeFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(nativeFetch);
+    try {
+      await expect(downloadResourceBlob("http://localhost/api/files/svg", {
+        headers: { "invalid header name": "x" },
+      })).rejects.toThrow();
+      expect(fetchSpy).toHaveBeenCalledOnce();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("preserves an HTTP service error and request id without retrying it", async () => {
+    const response = Response.json({ detail: "Service temporarily offline" }, {
+      status: 503,
+      headers: { "x-request-id": "resource-offline" },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(response);
+    try {
+      await expect(downloadResourceBlob("/api/files/art")).rejects.toMatchObject({
+        message: "Service temporarily offline",
+        response: { status: 503, headers: response.headers },
+      });
+      expect(fetchSpy).toHaveBeenCalledOnce();
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 
@@ -702,7 +870,7 @@ describe("apiClient", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi
       .fn()
-      .mockRejectedValueOnce(new TypeError("Failed to fetch")) as unknown as typeof fetch;
+      .mockRejectedValue(new TypeError("Failed to fetch")) as unknown as typeof fetch;
 
     try {
       let caught: unknown;
@@ -750,6 +918,8 @@ describe("apiClient", () => {
         }),
       );
       expect(useActionHistoryStore.getState().history).toHaveLength(0);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+      expect(postClientLog).toHaveBeenCalledOnce();
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -757,7 +927,7 @@ describe("apiClient", () => {
 
   it("turns interrupted resource body reads into readable errors", async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+    globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       headers: { get: () => "application/octet-stream" },

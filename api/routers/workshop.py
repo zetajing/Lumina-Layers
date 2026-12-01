@@ -12,9 +12,11 @@ import time
 from pathlib import Path
 from typing import Annotated, NoReturn
 from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import ValidationError
 
@@ -43,6 +45,7 @@ from api.schemas.workshop import (
 )
 from api.structured_logging import get_logger
 from api.routers.workshop_backend import raise_backend_error
+from api.workshop_install_progress import TrackArchiveInstall, get_archive_progress
 from api.workshop_runtime_service import (
     create_workshop_installer,
     existing_workshop_backend_runtime,
@@ -71,6 +74,7 @@ from core.workshop.constants import (
     WORKSHOP_API_VERSION,
 )
 from core.workshop.errors import WorkshopBackendError
+from core.workshop.install_progress import ArchiveInstallProgress, ArchiveInstallTracker
 from core.workshop.models import (
     RegistryIndex,
     RegistryModule,
@@ -86,6 +90,9 @@ router = APIRouter(prefix="/api/workshop/v1", tags=["Creative Workshop"])
 log = get_logger(__name__)
 
 LUMINA_VERSION = "2.0.1"
+_CATALOG_UNAVAILABLE = "Unable to load the Workshop catalog. Check your network and try again."
+_REGISTRY_DOWNLOAD_UNAVAILABLE = "The plugin package is temporarily unavailable. Check your network and try again."
+_REGISTRY_DOWNLOAD_TIMED_OUT = "The connection timed out. Check your network and try again."
 _PUBLIC_ASSET_EXTENSIONS = frozenset(
     {".png", ".jpg", ".jpeg", ".webp"}
 )
@@ -276,7 +283,10 @@ def _installed_version_response(
             python=declaration.python,
             platforms=declaration.platforms,
             capabilities=tuple(
-                WorkshopBackendCapabilityResponse(name=item.name, reason=item.reason)
+                WorkshopBackendCapabilityResponse(
+                    name=item.name, reason=item.reason,
+                    reason_i18n=_localized_response(item.reason_i18n) if item.reason_i18n else None,
+                )
                 for item in declaration.capabilities
             ),
             model_count=len(declaration.models),
@@ -306,6 +316,7 @@ def _installed_version_response(
             WorkshopPermissionResponse(
                 name=permission.name,
                 reason=permission.reason,
+                reason_i18n=_localized_response(permission.reason_i18n) if permission.reason_i18n else None,
             )
             for permission in manifest.permissions
         ),
@@ -395,6 +406,7 @@ def _catalog_module_response(
         versions.append(
             WorkshopCatalogVersionResponse(
                 version=version.version,
+                workshop_api_min=version.workshop_api.minimum,
                 state=version.state,
                 permissions=tuple(
                     WorkshopPermissionResponse(
@@ -476,7 +488,7 @@ def workshop_catalog() -> WorkshopCatalogResponse:
             event="workshop_catalog_refresh_failed",
             exc=exc,
             status_code=503,
-            detail="No trusted Creative Workshop catalog is available.",
+            detail=_CATALOG_UNAVAILABLE,
         )
     log.info(
         "Creative Workshop catalog refreshed",
@@ -523,6 +535,7 @@ def workshop_modules() -> WorkshopModulesResponse:
 )
 async def workshop_install_local(
     archive: Annotated[UploadFile, File()],
+    progress: TrackArchiveInstall = None,
 ) -> WorkshopModuleMutationResponse:
     """Install a validated local package as an inactive candidate.
 
@@ -546,7 +559,10 @@ async def workshop_install_local(
             suffix=".lumina-workshop",
             max_bytes=MAX_PACKAGE_BYTES,
         )
-        state = get_workshop_installer().install_candidate(
+        if progress is not None:
+            progress.stage("installing")
+        state = await run_in_threadpool(
+            get_workshop_installer().install_candidate,
             archive_path,
             source="local",
             source_repository="local",
@@ -599,17 +615,31 @@ _REGISTRY_DOWNLOAD_MAX_ATTEMPTS = 2
 _REGISTRY_DOWNLOAD_RETRY_DELAY_SECONDS = 0.25
 
 
+@router.get("/install/progress/{progress_id}")
+def workshop_archive_install_progress(progress_id: UUID, response: Response) -> ArchiveInstallProgress | None:
+    response.headers["Cache-Control"] = "no-store"
+    return get_archive_progress(progress_id)
+
+
 def _download_registry_package_with_retry(
     candidate: RegistryVersion,
     *,
     module_id: str,
+    progress: ArchiveInstallTracker | None = None,
 ) -> Path:
-    """Retry one idempotent download after a timeout or interrupted read."""
+    """Retry one idempotent download after a timeout or remote disconnect."""
 
     for attempt in range(1, _REGISTRY_DOWNLOAD_MAX_ATTEMPTS + 1):
         try:
+            if progress is not None:
+                return download_registry_package(candidate, progress=progress)
             return download_registry_package(candidate)
-        except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ReadError) as exc:
+        except (
+            httpx.ConnectTimeout,
+            httpx.ReadTimeout,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+        ) as exc:
             if attempt >= _REGISTRY_DOWNLOAD_MAX_ATTEMPTS:
                 raise
             log.warning(
@@ -638,6 +668,7 @@ def _download_registry_package_with_retry(
 )
 def workshop_install_registry(
     payload: RegistryInstallRequest,
+    progress: TrackArchiveInstall = None,
 ) -> WorkshopModuleMutationResponse:
     """Install one exact candidate selected from a trusted Registry.
 
@@ -669,7 +700,10 @@ def workshop_install_registry(
         archive_path = _download_registry_package_with_retry(
             candidate,
             module_id=payload.module_id,
+            progress=progress,
         )
+        if progress is not None:
+            progress.stage("installing")
         state = get_workshop_installer().install_candidate(
             archive_path,
             source="registry",
@@ -681,7 +715,7 @@ def workshop_install_registry(
             event="workshop_module_install_failed",
             exc=exc,
             status_code=503,
-            detail="No trusted Creative Workshop catalog is available.",
+            detail={"code": "registry-catalog-unavailable", "message": _CATALOG_UNAVAILABLE},
             module_id=payload.module_id,
             version=payload.version,
         )
@@ -690,7 +724,7 @@ def workshop_install_registry(
             event="workshop_module_install_failed",
             exc=exc,
             status_code=502,
-            detail="The Registry package could not be downloaded safely.",
+            detail={"code": "registry-download-failed", "message": _REGISTRY_DOWNLOAD_UNAVAILABLE},
             module_id=payload.module_id,
             version=payload.version,
         )
@@ -724,21 +758,13 @@ def workshop_install_registry(
         httpx.ProxyError,
     ) as exc:
         timed_out = isinstance(exc, httpx.TimeoutException)
-        description = (
-            "The Registry package download timed out."
-            if timed_out
-            else "The Registry package download was interrupted."
-        )
         _raise_workshop_http_error(
             event="workshop_module_install_failed",
             exc=exc,
             status_code=504 if timed_out else 502,
             detail={
                 "code": "registry-download-network-error",
-                "message": (
-                    f"{description} Check your connection to GitHub "
-                    "or use a network accelerator, then retry."
-                ),
+                "message": _REGISTRY_DOWNLOAD_TIMED_OUT if timed_out else _REGISTRY_DOWNLOAD_UNAVAILABLE,
             },
             module_id=payload.module_id,
             version=payload.version,
@@ -753,7 +779,7 @@ def workshop_install_registry(
             event="workshop_module_install_failed",
             exc=exc,
             status_code=502,
-            detail="The Registry package could not be downloaded.",
+            detail={"code": "registry-download-failed", "message": _REGISTRY_DOWNLOAD_UNAVAILABLE},
             module_id=payload.module_id,
             version=payload.version,
         )
@@ -778,6 +804,7 @@ def workshop_install_registry(
 )
 def workshop_install_github(
     payload: GithubInstallRequest,
+    progress: TrackArchiveInstall = None,
 ) -> WorkshopModuleMutationResponse:
     """Install a standard package from one exact GitHub Release.
 
@@ -786,10 +813,11 @@ def workshop_install_github(
 
     archive_path: Path | None = None
     try:
-        archive_path = resolve_github_release_package(
-            payload.repository_url,
-            payload.version,
-        )
+        if progress is not None:
+            archive_path = resolve_github_release_package(payload.repository_url, payload.version, progress=progress)
+            progress.stage("installing")
+        else:
+            archive_path = resolve_github_release_package(payload.repository_url, payload.version)
         state = get_workshop_installer().install_candidate(
             archive_path,
             source="github",

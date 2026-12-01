@@ -128,6 +128,7 @@ class WipeTowerPlacementRequest:
     reserve_model_brim_at_bed_edge: bool = True
     nozzle_change_volume: float = 0.0
     separate_material_bands: bool = False
+    tool_purge_volumes: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -231,11 +232,13 @@ def estimate_wipe_tower_depth(
     extruder_count: int = 1,
     filament_change_volume: float = 0.0,
     cyclic_toolchanges: bool = False,
+    tool_purge_volumes: Sequence[float] = (),
 ) -> float:
     """Estimate peak tower depth from native transition-volume facts.
 
+    Each optional per-tool volume is the purge allowance in mm³ for that destination.
     按原生换料体积和循环换料规则估算擦料塔深度，用于预留占地；
-    不改变冲刷量，也不会关闭擦料塔。
+    可按目标喷头传入各自的冲刷量（mm³）。
     """
 
     width = max(2.0, float(width))
@@ -252,27 +255,43 @@ def estimate_wipe_tower_depth(
     spacing_ratio = max(0.01, float(tower_infill_spacing_ratio))
     usable_line_length = max(tower_line_width, width - 2.0 * tower_line_width)
     transition_count = max(0, transition_count)
-    purge_line_length = purge_volume / (layer_height * tower_line_width)
-    lines_per_transition = (
-        math.ceil(purge_line_length / usable_line_length)
-        if purge_line_length > _EPSILON
-        else 0
-    )
-    line_count = lines_per_transition * transition_count
-    if extruder_count == 2:
-        change_volume = max(0.0, float(filament_change_volume)) * (
-            material_count // 2
+
+    def purge_lines(volume: float) -> int:
+        line_length = max(0.0, volume) / (layer_height * tower_line_width)
+        return math.ceil(line_length / usable_line_length) if line_length > _EPSILON else 0
+
+    if tool_purge_volumes and len(tool_purge_volumes) >= transition_count:
+        # A single visit to each destination can have a different native
+        # volume. Round each deposited path before adding the largest visits.
+        destinations = sorted(tool_purge_volumes, reverse=True)[:transition_count]
+        line_count = sum(purge_lines(volume) for volume in destinations)
+    else:
+        peak = max(tool_purge_volumes, default=purge_volume)
+        line_count = purge_lines(max(purge_volume, peak)) * transition_count
+    change_depth = 0.0
+    change_volume = max(0.0, float(filament_change_volume))
+    if extruder_count > 1 and change_volume > _EPSILON:
+        # Each transition can activate another physical nozzle. Without the
+        # sliced tool sequence, reserve ramming for every possible transition.
+        # Native nozzle-change paths use twice the regular line width and a
+        # rounded extrusion cross-section; each change rounds its own row count.
+        change_line_width = 2.0 * tower_line_width
+        change_section = layer_height * max(
+            0.01, change_line_width - layer_height * (1.0 - math.pi / 4.0)
         )
-        change_line_length = change_volume / (layer_height * tower_line_width)
-        if change_line_length > _EPSILON:
-            line_count += math.ceil(change_line_length / usable_line_length)
+        change_line_length = change_volume / change_section
+        change_usable_length = max(change_line_width, width - 2.0 * change_line_width)
+        change_rows = math.floor(change_line_length / change_usable_length) + 1
+        change_depth = change_rows * change_line_width * transition_count
 
     # Native Bambu/Orca-style towers reserve two structural paths around each
     # material-transition block.  The generated path depth is therefore
     # discretely larger than the continuous volume/area preview estimate,
     # especially for a narrow (vertical) strip.
     structural_lines = 2 * transition_count if line_count else 0
-    purge_depth = (line_count + structural_lines) * tower_line_width * spacing_ratio
+    purge_depth = (
+        (line_count + structural_lines) * tower_line_width + change_depth
+    ) * spacing_ratio
     if line_count:
         purge_depth += tower_line_width
     return max(_minimum_depth_for_height(model_height), purge_depth)
@@ -293,6 +312,9 @@ def _estimate_request_tower_depth(
             # A same-head nozzle exchange can ram the old filament and prime
             # the new one during the same visit.
             purge_volume=request.purge_volume + request.nozzle_change_volume,
+            tool_purge_volumes=tuple(
+                volume + request.nozzle_change_volume for volume in request.tool_purge_volumes
+            ),
             tower_infill_spacing_ratio=request.tower_infill_spacing_ratio,
             extruder_count=request.extruder_count,
             filament_change_volume=request.filament_change_volume,

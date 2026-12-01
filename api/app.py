@@ -75,6 +75,7 @@ from api.dependencies import (
     worker_pool,
 )
 from api.file_bridge import file_to_response
+from api.errors import to_http_exception
 from api.material_sync_scheduler import (
     cancel_material_sync_auto_refresh_tasks,
     start_material_sync_auto_refresh_tasks,
@@ -108,6 +109,7 @@ from api.workshop_runtime_service import (
     start_existing_backend_runtime,
 )
 from core.workshop import WorkshopError
+from core.errors import PreviewCacheStorageError
 from api.routers.projects import router as projects_router
 
 log = get_logger(__name__)
@@ -561,6 +563,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID", "X-Lumina-Job"],
     )
 
     @app.middleware("http")
@@ -599,7 +602,7 @@ def create_app() -> FastAPI:
             )
 
         if isinstance(response, Response):
-            response.headers["X-Request-ID"] = request_id
+            response.headers["X-Request-ID"] = getattr(request.state, "origin_request_id", request_id)
         reset_request_id(request_token)
         reset_session_id(session_token)
         return response
@@ -639,6 +642,10 @@ def create_app() -> FastAPI:
             content={"detail": jsonable_encoder(exc.detail)},
             headers=exc.headers,
         )
+
+    @app.exception_handler(PreviewCacheStorageError)
+    async def _preview_cache_storage_error(request: Request, exc: PreviewCacheStorageError) -> JSONResponse:
+        return await _log_http_exception(request, to_http_exception(exc, "preview cache"))
 
     @app.exception_handler(RequestValidationError)
     async def _log_request_validation_error(

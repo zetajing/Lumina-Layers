@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.on("application-menu-command", forward);
     return () => ipcRenderer.removeListener("application-menu-command", forward);
   },
+  supportsGeneratedSvgSave: true,
   saveGeneratedFile: (payload) => ipcRenderer.invoke("save-generated-file", payload),
   setGeneratedFileDirectory: (directory) =>
     ipcRenderer.invoke("set-generated-file-directory", directory),
@@ -53,6 +54,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("get-workshop-runtime-mode"),
   openWiki: (url) => ipcRenderer.invoke("open-wiki", url),
   openGradientModel: (url) => ipcRenderer.invoke("open-gradient-model", url),
+  openCommunityPage: (url) => ipcRenderer.invoke("open-community-page", url),
   pickWorkshopImage: () =>
     ipcRenderer.invoke("pick-workshop-image"),
 });

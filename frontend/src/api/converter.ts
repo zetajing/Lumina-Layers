@@ -37,13 +37,24 @@ import type {
   SimilarRecipesRequest,
   SimilarRecipesResponse,
   EditorCommitStatusResponse,
+  KeychainAnchorRequest,
   AutoDetectColorsResponse,
   ModelSurfaceHitTriangle,
   ModelSurfaceModelTransform,
   ModelSurfaceSelectResponse,
   ModelSurfaceUploadResponse,
   VectorPreviewRendererResponse,
+  GlbRendererOutcome,
 } from "./types";
+import type { PreviewSpacePoint } from "../utils/previewSpace";
+
+export async function fetchKeychainAnchor(
+  request: KeychainAnchorRequest,
+  signal: AbortSignal,
+): Promise<PreviewSpacePoint> {
+  const { data } = await apiClient.post<PreviewSpacePoint>("/convert/keychain-anchor", request, { signal });
+  return data;
+}
 
 /** 上传图片 + 参数，获取 2D 预览（返回 JSON，含 session_id 和 preview_url） */
 export async function convertPreview(
@@ -728,7 +739,7 @@ export async function regionRequantize(
  * 后端异步 GLB 构建状态快照：因为 replace 端点不再同步等 GLB，前端通过
  * 这个端点轮询拿 ``glb_url``，``status`` 切到 ready 后更新 previewGlbUrl。
  */
-export interface GlbStatusResponse {
+export interface GlbStatusResponse extends GlbRendererOutcome {
   session_id: string;
   status: "idle" | "pending" | "ready" | "error";
   glb_url: string | null;

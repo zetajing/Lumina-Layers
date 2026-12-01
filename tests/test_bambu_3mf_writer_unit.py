@@ -1781,7 +1781,7 @@ def test_flash_studio_creator_5_pro_uses_exact_native_profile_with_lumina_proces
     )
     assert project["nozzle_diameter"] == ["0.4"] * 4
     assert project["default_print_profile"] == (
-        "0.20mm Standard @Flashforge AD5M Pro 0.4 Nozzle"
+        "0.20mm Standard @FF C5"
     )
     assert project["print_settings_id"] == "Lumina"
     assert project["auxiliary_fan"] == "1"
@@ -2066,7 +2066,7 @@ def test_bambu_registry_x2d_uses_exact_native_project(tmp_path, monkeypatch) -> 
     assert template["prime_tower_width"] == "35"
     assert template["prime_tower_brim_width"] == "-1"
     assert template["different_settings_to_system"] == [
-        "enable_prime_tower;filament_colour;filament_multi_colour"
+        "enable_prime_tower", "filament_colour;filament_multi_colour", ""
     ]
     assert template["filament_settings_id"] == [
         "Bambu PLA Basic @BBL X2D 0.4 nozzle"
@@ -2119,7 +2119,7 @@ def test_bambu_a2_registry_uses_exact_native_project(tmp_path, monkeypatch) -> N
         "Bambu PLA Basic @BBL A2L 0.4 nozzle"
     ]
     assert template["different_settings_to_system"] == [
-        "enable_prime_tower;filament_colour;filament_multi_colour"
+        "enable_prime_tower", "filament_colour;filament_multi_colour", ""
     ]
     _assert_bambu_default_flush_volumes(template, material_count=1, toolhead_count=1)
     assert template["layer_height"] == "0.2"
@@ -2199,7 +2199,7 @@ def test_bambu_registry_project_settings_can_trim_native_template_filament_slots
         else:
             assert key not in settings
     _assert_bambu_default_flush_volumes(settings, material_count=4, toolhead_count=2)
-    assert len(settings["different_settings_to_system"]) == 1
+    assert len(settings["different_settings_to_system"]) == 6
     assert settings["version"] == "02.09.01.70"
     assert settings["prime_tower_width"] == "35"
 

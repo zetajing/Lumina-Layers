@@ -106,6 +106,7 @@ import {
   layoutFridgeMagnetsByCenters,
 } from "../../utils/fridgeMagnetLayout";
 import {
+  getSvgImageRotation,
   isSvgImageFile,
   resolveRotatedImageSize,
   rotateImageFile,
@@ -138,6 +139,7 @@ import {
 } from "./legacyLutSelection";
 import {
   buildPuzzlePreviewParams,buildPuzzlePreviewSourceKey,cancelDerivedPreviewWork,createDerivedPreviewActions,DEFAULT_LAYER_IMAGES_STATE,DEFAULT_PUZZLE_PREVIEW_STATE,
+  startPublishedPreviewGlb,
 } from "./previewArtifacts";
 import {
   canCommitPreviewResponse,
@@ -320,6 +322,11 @@ function rawPreviewFailureMessage(error: unknown): string {
   return tRuntime("converter_raw_preview_failed", { error: detail });
 }
 
+function decodedImageAspectRatio(file: File, width: number, height: number): number {
+  const rotation = getSvgImageRotation(file);
+  return rotation ? rotation.width / rotation.height : width / height;
+}
+
 async function recoverBrowserImagePreview(file: File, failedUrl: string): Promise<void> {
   const isCurrent = (url: string | null) => {
     const state = useConverterStore.getState();
@@ -331,7 +338,7 @@ async function recoverBrowserImagePreview(file: File, failedUrl: string): Promis
     if (!isCurrent(failedUrl)) return;
     useConverterStore.setState({
       imagePreviewUrl: preview_url,
-      ...buildImageAspectRatioState(useConverterStore.getState(), width / height),
+      ...buildImageAspectRatioState(useConverterStore.getState(), decodedImageAspectRatio(file, width, height)),
       error: null,
     });
   } catch (error) {
@@ -2062,6 +2069,7 @@ export const DEFAULT_STATE: ConverterState = {
   heightmapThumbnailUrl: null,
   heightmapUploadSessionId: null,
   previewGlbUrl: null,
+  previewGlbRender: null,
   previewPerformanceTiming: null,
   generatePerformanceTiming: null,
   lutMatchMode: null,
@@ -2462,7 +2470,13 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
       state = withCurrentConverterCatalogs(state, _get());
       const printer = resolveConverterSettings(state, useSettingsStore.getState()).printerModel;
       const bed = state.bedSizes.find((item) => item.printer_id === printer);
-      set({ ...state, ...(bed ? { bed_label: bed.label } : {}), previewRequestRevision: _get().previewRequestRevision + 1, previewSubmissionSequence: _get().previewSubmissionSequence + 1 });
+      set({
+        ...state,
+        add_loop: state.add_loop && !state.largeFormatEnabled,
+        ...(bed ? { bed_label: bed.label } : {}),
+        previewRequestRevision: _get().previewRequestRevision + 1,
+        previewSubmissionSequence: _get().previewSubmissionSequence + 1,
+      });
     },
     setImageFile: documentCommand((file: File | null) => {
       const currentFile = _get().imageFile;
@@ -2544,7 +2558,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
         ) {
           return;
         }
-        const ratio = img.naturalWidth / img.naturalHeight;
+        const ratio = decodedImageAspectRatio(file, img.naturalWidth, img.naturalHeight);
         set(buildImageAspectRatioState(_get(), ratio));
       };
       img.onerror = () => { void recoverBrowserImagePreview(file, previewUrl); };
@@ -2637,7 +2651,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
         ) {
           return;
         }
-        set(buildImageAspectRatioState(_get(), img.naturalWidth / img.naturalHeight));
+        set(buildImageAspectRatioState(_get(), decodedImageAspectRatio(file, img.naturalWidth, img.naturalHeight)));
       };
       img.src = previewUrl;
 
@@ -3732,10 +3746,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
     // --- 鎸備欢鐜?---
     setAddLoop: documentCommand((enabled: boolean) =>
       set((state) => ({
-        add_loop:
-          enabled && (state.puzzleEnabled || state.enable_fridge_magnet)
-            ? false
-            : enabled,
+        add_loop: enabled && !state.puzzleEnabled && !state.largeFormatEnabled && !state.enable_fridge_magnet,
         threemfDiskPath: null,
         downloadUrl: null,
       }))),
@@ -4058,16 +4069,17 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
 
     // --- 大画幅 ---
     setLargeFormatEnabled: documentCommand((enabled: boolean) =>
-      set((state) => ({
-        largeFormatEnabled:
-          enabled && (state.puzzleEnabled || state.enable_fridge_magnet)
-            ? false
-            : enabled,
-        largeFormatWarnings: [],
-        largeFormatFailedTiles: [],
-        threemfDiskPath: null,
-        downloadUrl: null,
-      }))),
+      set((state) => {
+        const largeFormatEnabled = enabled && !state.puzzleEnabled && !state.enable_fridge_magnet;
+        return {
+          largeFormatEnabled,
+          add_loop: state.add_loop && !largeFormatEnabled,
+          largeFormatWarnings: [],
+          largeFormatFailedTiles: [],
+          threemfDiskPath: null,
+          downloadUrl: null,
+        };
+      })),
     setTileWidthMm: documentCommand((width: number) =>
       set({
         tileWidthMm: Math.max(50, Number.isFinite(width) ? width : 50),
@@ -5469,7 +5481,11 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
         layer_order: layerOrder,
         color_layers: isDynamicMaterialActive(state) ? recipe.length
           : Math.max(recipe.length, state.color_layers ?? recipe.length),
-        layer_height_mm: state.layer_height_mm ?? state.selectedLutInfo?.layer_height_mm ?? 0.08,
+        layer_height_mm: state.layer_height_mm
+          ?? (state.source_version === "material"
+            ? state.materialLayerHeightMm
+            : state.selectedLutInfo?.layer_height_mm)
+          ?? 0.08,
         ...(virtualMaterials?.length ? { virtual_materials: virtualMaterials } : {}),
       });
     },
@@ -7195,6 +7211,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
           gradientSelection: null,
           ...restoredEditorState,
         });
+        startPublishedPreviewGlb(_get(), previewParams.enable_smooth_vector_preview);
         await _get().hydrateSelectionDocument();
         if (!editorResult && portableProjectColors.free_color_set.size > 0) {
           const freeColorRestoreSessionId = response.session_id;
@@ -7242,9 +7259,6 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
             return;
           }
           heightmapReuploadFailed = Boolean(latestState.error);
-        }
-        if (!glbUrl) {
-          _get()._pollAsyncGlb();
         }
         // Automatic colour edits belong to this preview request. Reading the
         // groups elsewhere must never repaint an already confirmed preview.
@@ -7517,7 +7531,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
             ) {
               return;
             }
-            set(buildImageAspectRatioState(_get(), img.naturalWidth / img.naturalHeight));
+            set(buildImageAspectRatioState(_get(), decodedImageAspectRatio(lastFile, img.naturalWidth, img.naturalHeight)));
           };
           img.onerror = () => { void recoverBrowserImagePreview(lastFile, previewUrl); };
           img.src = previewUrl;
@@ -7752,7 +7766,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
           ) {
             return;
           }
-          set(buildImageAspectRatioState(_get(), img.naturalWidth / img.naturalHeight));
+          set(buildImageAspectRatioState(_get(), decodedImageAspectRatio(singleFile, img.naturalWidth, img.naturalHeight)));
         };
         img.onerror = () => { void recoverBrowserImagePreview(singleFile, previewUrl); };
         img.src = previewUrl;
@@ -8158,6 +8172,7 @@ export const useConverterStore = create<ConverterState & ConverterActions>()(
       });
       set({
         ...partial,
+        add_loop: nextState.add_loop && !nextState.largeFormatEnabled,
         aspectRatio: nextState.target_width_mm / nextState.target_height_mm,
         modelBounds: null,
         ...fridgeMagnetState,
@@ -8227,7 +8242,7 @@ export const converterDocumentHistory = installConverterDocumentHistory(useConve
   if (file && (sources.aspectRatio === null || previewUrl?.startsWith("blob:"))) {
     const publishDimensions = (width: number, height: number, url?: string) => {
       const latest = useConverterStore.getState();
-      if (latest.imageFile === file && latest.imagePreviewUrl === previewUrl) useConverterStore.setState({ ...buildImageAspectRatioState(latest, width / height), ...(url ? { imagePreviewUrl: url } : {}) });
+      if (latest.imageFile === file && latest.imagePreviewUrl === previewUrl) useConverterStore.setState({ ...buildImageAspectRatioState(latest, decodedImageAspectRatio(file, width, height)), ...(url ? { imagePreviewUrl: url } : {}) });
     };
     if (isRawFileConverter(file) && !previewUrl) {
       void uploadImagePreview(file).then(result => publishDimensions(result.width, result.height, result.preview_url)).catch(error => {

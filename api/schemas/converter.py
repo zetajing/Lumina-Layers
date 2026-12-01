@@ -1700,6 +1700,24 @@ class CleanupSessionFilesResponse(BaseModel):
     cleaned: int = Field(0, description="删除的文件数")
 
 
+class KeychainAnchorRequest(BaseModel):
+    """Resolve a preview attachment against the active session's print geometry."""
+
+    session_id: str = Field(min_length=1)
+    width: float = Field(ge=2, le=10)
+    length: float = Field(ge=4, le=15)
+    hole: float = Field(ge=1, le=5)
+    angle: float = Field(ge=-180, le=180)
+    preset: Literal["top-center", "top-left", "top-right", "left-center", "right-center", "bottom-center"]
+
+
+class KeychainAnchorResponse(BaseModel):
+    """The default foot position in display millimetres relative to the body centre."""
+
+    x: float
+    y: float
+
+
 class VectorPreviewRendererRequest(BaseModel):
     """Select the lightweight browser renderer for an active Vector session.
 
@@ -1713,17 +1731,20 @@ class VectorPreviewRendererRequest(BaseModel):
     )
 
 
-class VectorPreviewRendererResponse(BaseModel):
-    """Pending state returned after scheduling a renderer-only rebuild.
+PreviewGlbRenderer = Literal["vector_analytic", "segmented"]
 
-    仅重建 renderer 后返回的 pending 状态。
-    """
+
+class VectorPreviewRendererResponse(BaseModel):
+    """The submitted job's state. Only a published GLB has a renderer."""
 
     session_id: str
-    status: Literal["pending"] = "pending"
+    status: Literal["pending", "ready", "error"] = "pending"
     job_token: str
-    glb_url: None = None
-    renderer: Literal["vector_analytic", "segmented"]
+    requested_renderer: PreviewGlbRenderer
+    glb_url: str | None = None
+    renderer: PreviewGlbRenderer | None = None
+    fallback_reason: str | None = None
+    error: str | None = None
 
 
 class BedSizeItem(BaseModel):

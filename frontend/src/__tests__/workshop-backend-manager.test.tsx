@@ -12,6 +12,7 @@ import type {
   InstalledWorkshopModule,
   InstalledWorkshopVersion,
   WorkshopBackendApi,
+  WorkshopBackendProgress,
   WorkshopBackendStatus,
   WorkshopBackendTaskResponse,
   WorkshopManagerApi,
@@ -19,6 +20,7 @@ import type {
 import { I18nProvider } from "../i18n/context";
 import { useSettingsStore } from "../stores/settingsStore";
 import { WorkshopPanel } from "../workshop/WorkshopPanel";
+import { BackendSetupDialog } from "../workshop/backend/BackendSetupDialog";
 import type { ManagedWorkshopProjectStorage } from "../workshop/projectStorage";
 import type { WorkshopFrameProps } from "../workshop/runtime/WorkshopFrame";
 import { useWorkshopStore } from "../workshop/store";
@@ -309,7 +311,8 @@ describe("Workshop backend management UI", () => {
     const dialog = await screen.findByRole("dialog", { name: "运行本机后端" });
     expect(within(dialog).getByText("未审核：此版本没有审核记录。")).toBeInTheDocument();
     expect(within(dialog).getByText("联网")).toBeInTheDocument();
-    expect(within(dialog).getByText(/权限与你的账户相同/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("alert")).toHaveAttribute("data-tone", "error");
+    expect(within(dialog).getByText(/以你的账户权限运行，可以读取、修改或删除/)).toBeInTheDocument();
     const confirm = within(dialog).getByRole("button", { name: "允许并安装" });
     expect(confirm).toBeDisabled();
     expect(backend.authorize).not.toHaveBeenCalled();
@@ -319,6 +322,186 @@ describe("Workshop backend management UI", () => {
     await waitFor(() => expect(backend.authorize).toHaveBeenCalledWith(MODULE_ID, "1.0.0", true));
     await waitFor(() => expect(backend.prepare).toHaveBeenCalledWith(MODULE_ID, "1.0.0"));
     expect(await screen.findByText(`opened ${MODULE_ID}@1.0.0 backend=true`)).toBeInTheDocument();
+  });
+
+  it("displays download failure details from the preparation task", async () => {
+    const backend = fakeBackend(status({
+      review_level: "reviewed",
+      requires_unreviewed_confirmation: false,
+    }));
+    const task = await backend.prepare(MODULE_ID, "1.0.0");
+    const detail = "Could not verify demo.whl. files.example returned HTTP 503.";
+    vi.mocked(backend.task).mockResolvedValue({
+      ...task,
+      status: "failed",
+      error: { code: "dependency-install-failed", message: detail },
+    });
+    renderPanel(fakeApi([backendModule()]), backend);
+
+    fireEvent.click(await screen.findByRole("button", { name: "打开" }));
+    const dialog = await screen.findByRole("dialog", { name: "运行本机后端" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "允许并安装" }));
+    expect(await within(dialog).findByText(detail)).toBeInTheDocument();
+  });
+
+  it.each(["official", "reviewed"] as const)("uses localized capability text and the chosen model source for %s code", async (reviewLevel) => {
+    const api = fakeApi([backendModule()]);
+    const backend = fakeBackend(status({
+      review_level: reviewLevel,
+      requires_unreviewed_confirmation: false,
+      capabilities: [{
+        name: "network",
+        reason: "Download data.",
+        reason_i18n: { zh_cn: "下载检测数据", en_us: "Download detection data." },
+      }],
+      download_sources: { python: [], wheels: [], models: ["huggingface.co", "modelscope.cn"], artifacts: [] },
+    }));
+    renderPanel(api, backend);
+
+    fireEvent.click(await screen.findByRole("button", { name: "打开" }));
+    const dialog = await screen.findByRole("dialog", { name: "运行本机后端" });
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(within(dialog).getByText("下载检测数据")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Download data.")).toBeNull();
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "模型" }), { target: { value: "modelscope.cn" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "允许并安装" }));
+    await waitFor(() => expect(backend.prepare).toHaveBeenCalledWith(MODULE_ID, "1.0.0", { models: "modelscope.cn" }));
+  });
+
+  it("shows the module declaration and updates the expected sources before starting preparation", async () => {
+    const backend = fakeBackend(status({
+      capabilities: [],
+      download_plan: {
+        python: [{ original: "github.com", sources: ["github.com"], count: 1, bytes: 32 * 1024 * 1024 }],
+        wheels: [
+          {
+            original: "files.pythonhosted.org", sources: ["pypi.tuna.tsinghua.edu.cn", "files.pythonhosted.org"],
+            count: 2, bytes: 2048, unknown_size_count: 1,
+          },
+          { original: "download.pytorch.org", sources: ["download.pytorch.org"], count: 1, bytes: 4096 },
+        ],
+        models: [
+          { original: "huggingface.co", sources: ["modelscope.cn", "huggingface.co"], count: 3, bytes: 3072 },
+          { original: "huggingface.co", sources: ["huggingface.co"], count: 6, bytes: 6144 },
+        ],
+        artifacts: [],
+      },
+    }));
+    renderPanel(fakeApi([backendModule()]), backend);
+
+    fireEvent.click(await screen.findByRole("button", { name: "打开" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "运行本机后端" }));
+    expect(dialog.getByRole("heading", { name: "模块声明" })).toBeInTheDocument();
+    expect(dialog.getByText("模块声明不会联网、启动其他程序或访问任务文件夹以外的文件。")).toBeInTheDocument();
+    expect(dialog.getByRole("alert")).toHaveAttribute("data-tone", "error");
+    expect(dialog.getByRole("heading", { name: "预计首选下载源" })).toBeInTheDocument();
+    expect(dialog.getByText("GitHub · 1 个文件 · 约 32 MB")).toBeInTheDocument();
+    expect(dialog.getByText("清华 PyPI 镜像 · 2 个文件 · 已知部分约 2.0 KB")).toBeInTheDocument();
+    expect(dialog.getByText("PyTorch · 1 个文件 · 约 4.0 KB")).toBeInTheDocument();
+    expect(dialog.getByText("ModelScope · 3 个文件 · 约 3.0 KB")).toBeInTheDocument();
+    expect(dialog.getByText("Hugging Face · 6 个文件 · 约 6.0 KB")).toBeInTheDocument();
+
+    const wheels = dialog.getByRole("combobox", { name: "Python 依赖包" });
+    expect(within(wheels).getByRole("option", { name: "清华 PyPI 镜像" })).toBeInTheDocument();
+    expect(within(wheels).queryByRole("option", { name: "PyTorch" })).toBeNull();
+    fireEvent.change(wheels, { target: { value: "original" } });
+    fireEvent.change(dialog.getByRole("combobox", { name: "模型" }), { target: { value: "original" } });
+    expect(dialog.getByText("PyPI · 2 个文件 · 已知部分约 2.0 KB")).toBeInTheDocument();
+    expect(dialog.getByText("Hugging Face · 9 个文件 · 约 9.0 KB")).toBeInTheDocument();
+    expect(backend.prepare).not.toHaveBeenCalled();
+
+    fireEvent.click(dialog.getByRole("checkbox", { name: /我信任发布者/ }));
+    fireEvent.click(dialog.getByRole("button", { name: "允许并安装" }));
+    await waitFor(() => expect(backend.prepare).toHaveBeenCalledWith(
+      MODULE_ID, "1.0.0", { wheels: "original", models: "original" },
+    ));
+  });
+
+  it("stabilizes both remaining times and keeps the overall and stage bars through each step", () => {
+    const props = {
+      moduleName: "Backend fixture",
+      status: status({ download_estimate: { bytes: 8192, incomplete: false } }),
+      phase: "preparing" as const,
+      failureCode: null, onConfirm: vi.fn(), onRetry: vi.fn(), onCancel: vi.fn(),
+    };
+    const viewOf = (progress: WorkshopBackendProgress | null) => (
+      <I18nProvider>
+        <BackendSetupDialog {...props} progress={progress} />
+      </I18nProvider>
+    );
+    const view = render(viewOf(null));
+    const dialog = within(screen.getByRole("dialog", { name: "正在安装后端" }));
+    const speed = dialog.getByText("下载速度").nextElementSibling;
+    const phaseTime = dialog.getByText("本阶段剩余").nextElementSibling;
+    const totalTime = dialog.getByText("全部下载剩余").nextElementSibling;
+    expect(speed).toHaveTextContent("测速中");
+    expect(phaseTime).toHaveTextContent("计算中");
+    expect(totalTime).toHaveTextContent("计算中");
+    expect(dialog.queryByText(/此版本没有审核记录/)).toBeNull();
+
+    const transfer = {
+      file_name: "demo.whl", source: "pypi.tuna.tsinghua.edu.cn", file_index: 1, file_count: 2,
+      received_bytes: 1024, total_bytes: 4096, bytes_per_second: 1024, eta_seconds: 3,
+    };
+    const progress = {
+      completed: 1, total: 5, phase: "wheel-download", downloaded_bytes: 2048, download: transfer,
+    };
+    const early = {
+      ...progress, downloaded_bytes: 1536,
+      download: { ...transfer, received_bytes: 512, bytes_per_second: 16 * 1024, eta_seconds: 1 },
+    };
+    view.rerender(viewOf(early));
+    expect(phaseTime).toHaveTextContent("计算中");
+    expect(totalTime).toHaveTextContent("计算中");
+    view.rerender(viewOf({ ...early }));
+    view.rerender(viewOf({
+      ...progress, downloaded_bytes: 1792,
+      download: { ...transfer, received_bytes: 768, eta_seconds: 4 },
+    }));
+    expect(phaseTime).toHaveTextContent("计算中");
+    expect(totalTime).toHaveTextContent("计算中");
+
+    view.rerender(viewOf(progress));
+    expect(dialog.getByText("demo.whl")).toBeInTheDocument();
+    expect(dialog.getByText("清华 PyPI 镜像")).toBeInTheDocument();
+    expect(dialog.getByText("本阶段已下载").nextElementSibling).toHaveTextContent("1.0 KB / 4.0 KB");
+    expect(speed).toHaveTextContent("1.0 KB/秒");
+    expect(phaseTime).toHaveTextContent("约 3 秒");
+    expect(totalTime).toHaveTextContent("约 6 秒");
+    expect(dialog.getByRole("progressbar", { name: "安装总进度" })).toHaveAttribute("value", "20");
+    expect(dialog.getByRole("progressbar", { name: "下载运行库" })).toHaveAttribute("value", "25");
+
+    view.rerender(viewOf({
+      ...progress, downloaded_bytes: 2304,
+      download: { ...transfer, received_bytes: 1280, bytes_per_second: 1, eta_seconds: 2816 },
+    }));
+    expect(phaseTime).toHaveTextContent(/^约 [34] 秒$/);
+    expect(totalTime).toHaveTextContent(/^约 [67] 秒$/);
+    const lastPhase = phaseTime?.textContent;
+    const lastTotal = totalTime?.textContent;
+
+    view.rerender(viewOf({ ...progress, download: {
+      ...transfer, file_name: "different.whl", source: "files.pythonhosted.org",
+      file_index: 2, bytes_per_second: null, eta_seconds: null,
+    } }));
+    expect(dialog.getByText("different.whl")).toBeInTheDocument();
+    expect(speed).toHaveTextContent("测速中");
+    expect(phaseTime?.textContent).toBe(lastPhase);
+    expect(totalTime?.textContent).toBe(lastTotal);
+
+    view.rerender(viewOf({ completed: 1, total: 5, phase: "environment", downloaded_bytes: 5120 }));
+    expect(screen.getByRole("status")).toHaveTextContent("安装运行库");
+    expect(dialog.getByText("合计已下载").nextElementSibling).toHaveTextContent("5.0 KB / 约 8.0 KB");
+    expect(dialog.getByRole("progressbar", { name: "安装总进度" })).toHaveAttribute("value", "20");
+    expect(dialog.getByRole("progressbar", { name: "安装运行库" })).not.toHaveAttribute("value");
+    expect(phaseTime).toHaveTextContent("—");
+    expect(speed).toHaveTextContent("—");
+
+    view.rerender(viewOf({ completed: 3, total: 5, phase: "self-check", downloaded_bytes: 5120 }));
+    expect(totalTime?.textContent).toBe(lastTotal);
+    view.rerender(viewOf({ completed: 4, total: 5, phase: "variant-check", downloaded_bytes: 8192 }));
+    expect(totalTime).toHaveTextContent("下载已完成");
+    expect(dialog.getByRole("button", { name: "取消安装" })).toBeEnabled();
   });
 
   it("opens a prepared, authorized backend without asking again", async () => {
@@ -448,6 +631,53 @@ describe("Workshop backend management errors", () => {
     expect(within(row).getByRole("combobox")).toHaveValue("");
   });
 
+  it("follows the download task when an installed backend enables GPU acceleration", async () => {
+    const prepared = status({
+      authorization: "granted",
+      preparation: "prepared",
+      requires_unreviewed_confirmation: false,
+      variants: [{
+        id: "accel", name: { "zh-CN": "GPU 加速", "en-US": "GPU acceleration" },
+        description: { "zh-CN": "测试", "en-US": "Test" },
+        available: true, prepared: false, failure_code: null, dependencies: null,
+      }],
+    });
+    const backend = fakeBackend(prepared);
+    const task = prepareTask("running");
+    vi.mocked(backend.setAcceleration).mockResolvedValue({
+      ...prepared, acceleration: "accel", preparation_task_id: task.task_id,
+      download_estimate: { bytes: 4096, incomplete: false },
+    });
+    vi.mocked(backend.task).mockResolvedValue({
+      ...task, progress: {
+        completed: 4, total: 5, phase: "variant-download", downloaded_bytes: 1024,
+        download: {
+          source: "download.pytorch.org", file_name: "gpu.whl", file_index: 1, file_count: 1,
+          received_bytes: 1024, total_bytes: 4096, bytes_per_second: 1024, eta_seconds: 3,
+        },
+      },
+    });
+    renderPanel(fakeApi([backendModule()]), backend);
+    const row = await screen.findByTestId(`workshop-backend-${MODULE_ID}`);
+    fireEvent.change(within(row).getByRole("combobox"), { target: { value: "accel" } });
+
+    expect(await within(row).findByText(/下载加速运行库/)).toBeInTheDocument();
+    expect(within(row).getByText("本阶段已下载").nextElementSibling).toHaveTextContent("1.0 KB / 4.0 KB");
+    expect(within(row).getByText("全部下载剩余").nextElementSibling).toHaveTextContent("计算中");
+    expect(backend.task).toHaveBeenCalledWith(MODULE_ID, task.task_id);
+    expect(within(row).getByRole("combobox")).toBeDisabled();
+
+    vi.mocked(backend.cancel).mockResolvedValue(prepareTask("cancelled"));
+    vi.mocked(backend.status).mockResolvedValue({
+      ...prepared, acceleration: "accel", failure_code: "cancelled",
+    });
+    fireEvent.click(within(row).getByRole("button", { name: "取消安装" }));
+    expect(await within(row).findByText("已取消加速准备，当前可使用 CPU。")).toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("button", { name: "重试加速安装" }));
+    expect(backend.setAcceleration).toHaveBeenCalledTimes(2);
+    expect(backend.setAcceleration).toHaveBeenLastCalledWith(MODULE_ID, "accel");
+  });
+
   it("keeps a refused deletion beside its item after the list refreshes", async () => {
     const backend = fakeBackend(status());
     vi.mocked(backend.deleteTaskData).mockRejectedValue(refused(409, "task-active"));
@@ -478,5 +708,45 @@ describe("Workshop backend management errors", () => {
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("未能取消，安装仍在继续");
     expect(within(dialog).getByRole("button", { name: "取消安装" })).toBeInTheDocument();
     taskStatus = "cancelled";
+  });
+
+  it("does not start downloading when cancelled while authorizing", async () => {
+    const backend = fakeBackend(status());
+    let finishAuthorization: (() => void) | undefined;
+    vi.mocked(backend.authorize).mockImplementation(() => new Promise((resolve) => {
+      finishAuthorization = () => resolve(status({ authorization: "granted" }));
+    }));
+    renderPanel(fakeApi([backendModule()]), backend);
+    fireEvent.click(await screen.findByRole("button", { name: "打开" }));
+    const dialog = await screen.findByRole("dialog", { name: "运行本机后端" });
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /我信任发布者/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "允许并安装" }));
+    await waitFor(() => expect(backend.authorize).toHaveBeenCalled());
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消安装" }));
+    finishAuthorization?.();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(backend.prepare).not.toHaveBeenCalled();
+    expect(screen.queryByText(/^opened /)).toBeNull();
+  });
+
+  it("cancels a task whose ID arrives after the user stops preparation", async () => {
+    const backend = fakeBackend(status());
+    let finishSubmission: (() => void) | undefined;
+    vi.mocked(backend.prepare).mockImplementation(() => new Promise((resolve) => {
+      finishSubmission = () => resolve(prepareTask("running"));
+    }));
+    vi.mocked(backend.cancel).mockResolvedValue(prepareTask("cancelled"));
+    vi.mocked(backend.task).mockResolvedValue(prepareTask("succeeded"));
+    renderPanel(fakeApi([backendModule()]), backend);
+    fireEvent.click(await screen.findByRole("button", { name: "打开" }));
+    const dialog = await screen.findByRole("dialog", { name: "运行本机后端" });
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /我信任发布者/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "允许并安装" }));
+    await waitFor(() => expect(backend.prepare).toHaveBeenCalled());
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消安装" }));
+    finishSubmission?.();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(backend.cancel).toHaveBeenCalledWith(MODULE_ID, prepareTask("running").task_id);
+    expect(screen.queryByText(/^opened /)).toBeNull();
   });
 });

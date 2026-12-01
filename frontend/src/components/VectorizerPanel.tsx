@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { motion } from "framer-motion";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "../i18n/context";
-import { useVectorizerStore } from "../stores/vectorizerStore";
+import { SVG_INPUT_HINT, useVectorizerStore } from "../stores/vectorizerStore";
 import { useConverterStore } from "../stores/converter";
 import { useWidgetStore } from "../stores/widgetStore";
 import { usePanZoom } from "../hooks/usePanZoom";
@@ -22,6 +29,7 @@ import ZoomViewport from "./ui/ZoomViewport";
 import { cx, resolvePanelSurfaceClass, resolveSectionCardClass } from "./ui/panelPrimitives";
 import HelpDot from "./ui/HelpDot";
 import { WIKI_DOCS } from "../utils/wikiDocs";
+import { saveGeneratedFile } from "../utils/saveGeneratedFile";
 
 const ACCEPT_FORMATS = "image/png,image/jpeg,image/webp,image/bmp";
 
@@ -43,6 +51,7 @@ export default function VectorizerPanel() {
   const workspace = useWorkspaceMode();
 
   const {
+    imageFile,
     imagePreviewUrl,
     params,
     isProcessing,
@@ -50,6 +59,7 @@ export default function VectorizerPanel() {
     result,
   } = useVectorizerStore(
     useShallow((s) => ({
+      imageFile: s.imageFile,
       imagePreviewUrl: s.imagePreviewUrl,
       params: s.params,
       isProcessing: s.isProcessing,
@@ -81,6 +91,16 @@ export default function VectorizerPanel() {
   const svgUrl = result?.svg_url ?? null;
   const [isDownloading, setIsDownloading] = useState(false);
   const [resultActionError, setResultActionError] = useState<string | null>(null);
+  const pendingSvg = useRef<{ url: string; blob: Promise<Blob> } | null>(null);
+
+  const fetchSvg = useCallback((url: string) => {
+    if (pendingSvg.current?.url === url) return pendingSvg.current.blob;
+    const request = { url, blob: downloadResourceBlob(buildFileUrl(url)) };
+    pendingSvg.current = request;
+    return request.blob.finally(() => {
+      if (pendingSvg.current === request) pendingSvg.current = null;
+    });
+  }, []);
 
   useEffect(() => {
     setResultActionError(null);
@@ -90,26 +110,20 @@ export default function VectorizerPanel() {
     if (!svgUrl) return;
     setIsDownloading(true);
     setResultActionError(null);
-    let objectUrl: string | null = null;
     try {
-      const blob = await downloadResourceBlob(buildFileUrl(svgUrl));
-      objectUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = objectUrl;
-      a.download = "vectorized.svg";
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      const blob = await fetchSvg(svgUrl);
+      await saveGeneratedFile(blob, "vectorized.svg", "svg");
     } catch (err) {
-      setResultActionError(toVisibleErrorMessage(err, t("vec.resource_action_failed")));
+      const message = err instanceof Error ? err.message : "";
+      setResultActionError(
+        message === "file_save_failed" || message === "file_save_too_large"
+          ? t(message)
+          : toVisibleErrorMessage(err, t("vec.resource_action_failed")),
+      );
     } finally {
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
       setIsDownloading(false);
     }
-  }, [svgUrl, t]);
+  }, [svgUrl, fetchSvg, t]);
 
   const [isSending, setIsSending] = useState(false);
   const handleSendToConverter = useCallback(async () => {
@@ -117,7 +131,7 @@ export default function VectorizerPanel() {
     setIsSending(true);
     setResultActionError(null);
     try {
-      const blob = await downloadResourceBlob(buildFileUrl(svgUrl));
+      const blob = await fetchSvg(svgUrl);
       const file = new File([blob], "vectorized.svg", { type: "image/svg+xml" });
       const converterStore = useConverterStore.getState();
       converterStore.loadVectorizedSvgIntoConverter(file);
@@ -127,9 +141,72 @@ export default function VectorizerPanel() {
     } finally {
       setIsSending(false);
     }
-  }, [svgUrl, t]);
+  }, [svgUrl, fetchSvg, t]);
 
   const isDetailEnabled = params.detail_level >= 0;
+
+  // Wipe comparison between the uploaded bitmap (left) and the vectorized SVG
+  // (right). Both layers share the same zoom/pan state, so the divider only
+  // changes how much of each side is visible.
+  // 原图（左）与矢量化 SVG（右）的擦除对比：两层共用缩放/平移状态，
+  // 分割线只决定各自露出多少。
+  const [compareSplit, setCompareSplit] = useState(0.5);
+  const compareWrapperRef = useRef<HTMLDivElement>(null);
+  const comparePointerIdRef = useRef<number | null>(null);
+  const comparePercent = compareSplit * 100;
+  const visiblePercent = Math.round(comparePercent);
+  // The vectorizer traces stored pixels; only its TIFF decoder applies orientation.
+  const isTiff = imageFile?.type
+    ? imageFile.type === "image/tiff"
+    : /\.tiff?$/i.test(imageFile?.name ?? "");
+
+  const updateCompareSplit = useCallback((clientX: number) => {
+    const rect = compareWrapperRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    setCompareSplit(Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)));
+  }, []);
+
+  const handleComparePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    // Suppress the compatibility mousedown that would start a viewport pan.
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button !== 0 || (event.pointerType === "touch" && !event.isPrimary)) return;
+    event.currentTarget.focus({ preventScroll: true });
+    comparePointerIdRef.current = event.pointerId;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    updateCompareSplit(event.clientX);
+  }, [updateCompareSplit]);
+
+  const handleComparePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (comparePointerIdRef.current !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    updateCompareSplit(event.clientX);
+  }, [updateCompareSplit]);
+
+  const handleComparePointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (comparePointerIdRef.current !== event.pointerId) return;
+    event.stopPropagation();
+    comparePointerIdRef.current = null;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // Capture may already be gone after pointercancel.
+    }
+  }, []);
+
+  const handleCompareKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 0.1 : 0.02;
+    const decrease = event.key === "ArrowLeft" || event.key === "ArrowDown";
+    if (decrease || event.key === "ArrowRight" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const delta = decrease ? -step : step;
+      setCompareSplit((value) => Math.min(1, Math.max(0, value + delta)));
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      setCompareSplit(event.key === "Home" ? 0 : 1);
+    }
+  }, []);
 
   return (
     <motion.div
@@ -148,6 +225,9 @@ export default function VectorizerPanel() {
           accept={ACCEPT_FORMATS}
           preview={imagePreviewUrl ?? undefined}
         />
+        {error === SVG_INPUT_HINT && (
+          <p role="alert" className="text-sm text-red-600 dark:text-red-400">{t(SVG_INPUT_HINT)}</p>
+        )}
 
         {/* ===== Basic Parameters ===== */}
         <div className={cx(resolveSectionCardClass(workspace.mode), "flex flex-col gap-3")}>
@@ -286,9 +366,8 @@ export default function VectorizerPanel() {
           variant="primary"
         />
 
-        {/* Error */}
-        {error && (
-          <div className="rounded-[22px] border border-red-200 bg-red-50 p-3 dark:border-red-800 dark:bg-red-900/20">
+        {error && error !== SVG_INPUT_HINT && (
+          <div role="alert" className="rounded-[22px] border border-red-200 bg-red-50 p-3 dark:border-red-800 dark:bg-red-900/20">
             <p className="text-sm text-red-600 dark:text-red-400">
               {t("vec.error")}: {error}
             </p>
@@ -501,38 +580,67 @@ export default function VectorizerPanel() {
               </button>
             </div>
 
-            {/* Synced side-by-side comparison */}
-            <div className={`grid grid-cols-1 gap-4 ${workspace.isWide ? "2xl:grid-cols-2" : ""}`}>
-              {/* Original */}
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  {t("vec.original")}
-                </span>
-                <ZoomViewport
-                  src={imagePreviewUrl ?? undefined}
-                  alt={t("vec.original")}
-                  scale={compareZoom.scale}
-                  translate={compareZoom.translate}
-                  zoom={compareZoom.zoom}
-                  mouseHandlers={compareZoom.mouseHandlers}
-                />
-              </div>
-
-              {/* SVG Preview */}
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  {t("vec.svg_preview")}
-                </span>
-                <ZoomViewport
-                  src={svgUrl ?? undefined}
-                  alt={t("vec.svg_preview")}
-                  scale={compareZoom.scale}
-                  translate={compareZoom.translate}
-                  zoom={compareZoom.zoom}
-                  mouseHandlers={compareZoom.mouseHandlers}
-                />
-              </div>
-            </div>
+            {/* Drag-to-compare wipe: original on the left, vectorized SVG on
+                the right, sharing one zoom/pan viewport. */}
+            <ZoomViewport
+              src={imagePreviewUrl ?? undefined}
+              alt={t("vec.original")}
+              imageOrientation={isTiff ? "from-image" : "none"}
+              comparisonSrc={svgUrl ?? undefined}
+              comparisonAlt={t("vec.svg_preview")}
+              comparisonSplit={svgUrl ? compareSplit : null}
+              scale={compareZoom.scale}
+              translate={compareZoom.translate}
+              zoom={compareZoom.zoom}
+              mouseHandlers={compareZoom.mouseHandlers}
+            >
+              {svgUrl && (
+                <div ref={compareWrapperRef} className="pointer-events-none absolute inset-0">
+                  <div
+                    data-testid="vectorizer-compare-divider"
+                    role="slider"
+                    tabIndex={0}
+                    aria-orientation="horizontal"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={visiblePercent}
+                    aria-valuetext={`${visiblePercent}%`}
+                    aria-label={t("vec.compare_slider")}
+                    className="image-compare-divider pointer-events-auto absolute inset-y-0 z-10 w-8 -translate-x-1/2 cursor-col-resize touch-none select-none"
+                    style={{ left: `${comparePercent}%` }}
+                    onPointerDown={handleComparePointerDown}
+                    onPointerMove={handleComparePointerMove}
+                    onPointerUp={handleComparePointerUp}
+                    onPointerCancel={handleComparePointerUp}
+                    onLostPointerCapture={handleComparePointerUp}
+                    onKeyDown={handleCompareKeyDown}
+                  >
+                    <div className="image-compare-divider-line pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2" />
+                    <div className="image-compare-handle pointer-events-none absolute left-1/2 top-1/2 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full backdrop-blur-sm">
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M9 6 4 12l5 6M15 6l5 6-5 6" />
+                      </svg>
+                    </div>
+                  </div>
+                  <div className="image-compare-label pointer-events-none absolute bottom-2 left-2 z-10 rounded-full px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm">
+                    {t("vec.original")}
+                  </div>
+                  <div className="image-compare-label pointer-events-none absolute bottom-2 right-2 z-10 rounded-full px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm">
+                    {t("vec.svg_preview")}
+                  </div>
+                </div>
+              )}
+            </ZoomViewport>
 
             {/* Stats & Download */}
             <div className={`flex flex-col gap-3 rounded-[24px] border border-slate-200 bg-slate-100 px-4 py-3 dark:border-slate-700 dark:bg-slate-800/60 ${workspace.isWide ? "xl:flex-row xl:items-center xl:justify-between" : ""}`}>

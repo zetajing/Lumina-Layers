@@ -129,11 +129,11 @@ def _auto_placement_profile_slicer_cases() -> tuple[
 @pytest.mark.parametrize(
     ("printer_id", "slicer", "expected_volume"),
     (
-        # These are the active native material defaults for the selected
-        # slicer profiles, not values inferred from a legacy machine template.
         ("bambu-a1-mini", "BambuStudio", 45.0),
-        ("bambu-a1-mini", "OrcaSlicer", 30.0),
-        ("flashforge-creator-5", "FlashStudio", 45.0),
+        ("bambu-a1-mini", "OrcaSlicer", 45.0),
+        ("bambu-p1s", "OrcaSlicer", 45.0),
+        ("snapmaker-u1", "OrcaSlicer", 18.0),
+        ("flashforge-creator-5", "FlashStudio", 30.0),
         ("anycubic-kobra-3-v2", "AnycubicSlicerNext", 20.0),
     ),
 )
@@ -147,10 +147,73 @@ def test_tower_planning_uses_native_slicer_prime_volume(
         printer_id=printer_id,
         slicer=slicer,
     )
-    _add_material_boxes(writer, width=4.0, depth=4.0, height=1.2, count=1)
+    _add_material_boxes(writer, width=4.0, depth=4.0, height=1.2)
 
-    layout = read_project_layout(writer._get_base_config_template(), slicer_id=slicer)
-    assert layout["purge_volume"] == pytest.approx(expected_volume)
+    assert _placement_request(writer).purge_volume == pytest.approx(expected_volume)
+
+
+def test_snapmaker_u1_mixed_materials_reserve_ramming_and_separate_tower_bands() -> None:
+    glow = "Snapmaker PLA Glow @U1 0.4 nozzle"
+    writer = BambuStudio3MFWriter(
+        "mixed-tower.3mf",
+        printer_id="snapmaker-u1",
+        slicer="SnapmakerOrca",
+        device_profile_id="SnapmakerOrca:snapmaker:snapmaker-u1:0.4",
+        material_types={"Material 4": "PETG"},
+        native_filament_profiles={
+            "Material 1": glow,
+            "Material 2": "Snapmaker PLA Basic @U1",
+            "Material 3": glow,
+            "Material 4": "Snapmaker PETG Translucent @U1 0.4 nozzle",
+        },
+    )
+    _add_material_boxes(writer, width=6.0, depth=6.0, height=0.24)
+
+    request = _placement_request(writer)
+    assert request.material_count == 4
+    assert request.filament_change_volume == pytest.approx(10.0)
+    assert request.cyclic_toolchanges is True
+
+
+@pytest.mark.parametrize(
+    ("height", "purge_rows", "tool_volumes", "wall"),
+    [
+        ("0.12", ["15", "90"] * 4, [45, 90, 45, 90], "rectangle"),
+        ("0.08", ["15", "90"] * 4, [45, 90, 45, 90], "rectangle"),
+        ("0.12", ["15"] * 7 + ["90"], [45, 45, 45, 45], "rib"),
+    ],
+)
+def test_snapmaker_u1_standard_flow_keeps_room_for_a_176mm_model(
+    height: str, purge_rows: list[str], tool_volumes: list[int], wall: str,
+) -> None:
+    writer = BambuStudio3MFWriter(
+        "standard-flow.3mf", slicer="SnapmakerOrca", printer_id="snapmaker-u1",
+        device_profile_id="SnapmakerOrca:snapmaker:snapmaker-u1:0.4",
+        settings={"layer_height": height, "initial_layer_print_height": height},
+        native_filament_profiles={
+            f"Material {i}": "Snapmaker PLA Glow @U1 0.4 nozzle" for i in range(1, 5)
+        },
+    )
+    _add_material_boxes(writer, width=176.0, depth=176.0, height=0.24)
+    request = writer._build_fatcat_project_request(
+        writer._build_material_palette()[0], writer._select_metadata_target(),
+    )
+    project = json.loads(compose_builtin_project_settings(request)["project_settings_json"])
+    assert project["filament_volume_type"] == ["standard"] * 4
+    assert project["filament_flow_support"] == ["standard", "high_flow"] * 4
+    project["filament_minimal_purge_on_wipe_tower"] = purge_rows
+
+    placement = writer._get_wipe_tower_placement(effective_settings=project)
+
+    assert placement is not None
+    assert placement.requires_manual_adjustment is False
+    assert placement.model_bounds.width == pytest.approx(176.0)
+    assert placement.model_bounds.height == pytest.approx(176.0)
+    layout = read_project_layout(project, slicer_id=writer.slicer)
+    assert layout["purge_volume"] == 45
+    assert layout["tower_tool_purge_volumes"] == tool_volumes
+    assert (placement.tower_wall_type or project["wipe_tower_wall_type"]) == wall
+    assert placement.model_outer_bounds.intersection_area(placement.tower_outer_bounds) == 0
 
 
 @pytest.mark.parametrize(
@@ -158,6 +221,8 @@ def test_tower_planning_uses_native_slicer_prime_volume(
     [
         ("OrcaSlicer", {"wipe_tower_wall_type": "rib"}, 8.0, True),
         ("OrcaSlicer", {"wipe_tower_wall_type": "rectangle"}, 0.0, False),
+        ("FlashStudio", {"wipe_tower_wall_type": "rib"}, 8.0, True),
+        ("FlashStudio", {"wipe_tower_wall_type": "rectangle"}, 0.0, False),
         ("OrcaSlicer", {"wipe_tower_wall_type": "rib", "wipe_tower_rib_width": "0"}, 0.0, True),
         ("BambuStudio", {"prime_tower_rib_wall": "1"}, 8.0, True),
         ("BambuStudio", {"prime_tower_rib_wall": "1", "prime_tower_rib_width": "0"}, 0.0, True),
@@ -165,7 +230,10 @@ def test_tower_planning_uses_native_slicer_prime_volume(
     ],
 )
 def test_layout_consumes_native_rib_settings(slicer, wall_fields, rib_width, square_rib_body) -> None:
-    writer = BambuStudio3MFWriter("rib-layout.3mf", slicer=slicer)
+    writer = BambuStudio3MFWriter(
+        "rib-layout.3mf", slicer=slicer,
+        **({"printer_id": "flashforge-creator-5"} if slicer == "FlashStudio" else {}),
+    )
     prefix = "prime_tower" if slicer == "BambuStudio" else "wipe_tower"
     project = {
         "printable_area": ["0x0", "256x0", "256x256", "0x256"],
@@ -462,9 +530,15 @@ def test_disabled_auto_placement_preserves_u1_template_without_warning(
     assert read_wipe_tower_placement_warnings(output_path) == []
 
 
-@pytest.mark.parametrize("slicer", ("BambuStudio", "OrcaSlicer"))
+@pytest.mark.parametrize(
+    ("slicer", "wall_key", "rectangular_wall"),
+    (
+        ("BambuStudio", "prime_tower_rib_wall", "0"),
+        ("OrcaSlicer", "wipe_tower_wall_type", "rectangle"),
+    ),
+)
 def test_a1_mini_uses_vertical_strip_for_tall_model(
-    slicer: str,
+    slicer: str, wall_key: str, rectangular_wall: str,
 ) -> None:
     writer = BambuStudio3MFWriter(
         "a1-mini-tall.3mf",
@@ -478,13 +552,9 @@ def test_a1_mini_uses_vertical_strip_for_tall_model(
     assert placement is not None
     assert placement.requires_manual_adjustment is False
     assert placement.warning_code is None
-    if slicer == "BambuStudio":
-        assert placement.tower_wall_type == "rectangle"
-        assert placement.reason == "adapted_right_rectangle"
-        _assert_native_a1_rib_has_no_space(writer)
-    else:
-        assert placement.tower_wall_type is None
-        assert placement.reason == "adapted_right"
+    _assert_native_a1_rib_has_no_space(writer)
+    assert placement.tower_wall_type == "rectangle"
+    assert placement.reason == "adapted_right_rectangle"
     assert placement.adapted is True
     settings = _project_settings(writer)
     assert _layout_is_safe(placement, _placement_request(writer))
@@ -497,14 +567,9 @@ def test_a1_mini_uses_vertical_strip_for_tall_model(
     assert float(settings["wipe_tower_x"][0]) == pytest.approx(placement.tower_bounds.left)
     assert float(settings["wipe_tower_y"][0]) == pytest.approx(placement.tower_bounds.bottom)
     assert set(settings["different_settings_to_system"][0].split(";")) >= {
-        "prime_tower_width", "wipe_tower_rotation_angle", "wipe_tower_x", "wipe_tower_y",
+        "prime_tower_width", "wipe_tower_rotation_angle", "wipe_tower_x", "wipe_tower_y", wall_key,
     }
-    if slicer == "BambuStudio":
-        assert writer._get_base_config_template()["prime_tower_rib_wall"] == "1"
-        assert settings["prime_tower_rib_wall"] == "0"
-        assert "prime_tower_rib_wall" in (
-            settings["different_settings_to_system"][0].split(";")
-        )
+    assert settings[wall_key] == rectangular_wall
 
 
 def test_a1_mini_adapted_strip_keeps_visible_physical_edge_clearance() -> None:
@@ -656,17 +721,15 @@ def test_profile_model_brim_is_reserved_unless_explicitly_disabled() -> None:
     "printer_id",
     ["flashforge-creator-5", "flashforge-creator-5-pro"],
 )
-def test_c5_family_uses_30_mm_vertical_strip_for_tall_model(printer_id: str) -> None:
+def test_c5_family_uses_native_rectangle_when_rib_tower_cannot_fit(printer_id: str) -> None:
     writer = BambuStudio3MFWriter(
         "c5-long-strip.3mf",
         printer_id=printer_id,
         slicer="FlashStudio",
     )
-    # The native 35 mm tower is the template input for small models.
-    # Flash Studio expands a nominal narrow tower to a roughly 58.5 x 61 mm
-    # interface footprint. A 200 mm horizontal setting is therefore clamped
-    # back into this tall model; the native-safe fallback is the 30 mm width
-    # idiom plus a left translation of the unchanged model.
+    # A native rib tower squares its body and cannot become a narrow strip.
+    # The supported rectangular wall can fit without shrinking the model or
+    # disabling the native tool-change heating and tower interface features.
     _add_material_boxes(writer, width=180.0, depth=203.0)
 
     settings = _project_settings(writer)
@@ -675,15 +738,17 @@ def test_c5_family_uses_30_mm_vertical_strip_for_tall_model(printer_id: str) -> 
     assert placement is not None
     assert placement.adapted is True
     assert placement.requires_manual_adjustment is False
-    assert placement.reason in {"adapted_right", "adapted_left"}
-    assert float(settings["prime_tower_width"]) == pytest.approx(30.0)
+    assert placement.reason in {"adapted_right_rectangle", "adapted_left_rectangle"}
+    assert settings["wipe_tower_wall_type"] == "rectangle"
+    assert settings["ooze_prevention"] == "1"
+    assert settings["enable_tower_interface_features"] == "1"
     assert settings["enable_prime_tower"] == "1"
-    assert placement.tower_bounds.width == pytest.approx(58.5)
-    assert placement.tower_bounds.height >= 61.0
     assert placement.model_bounds.width == pytest.approx(180.0)
-    assert placement.model_bounds.left == pytest.approx(5.0)
+    assert placement.model_bounds.height == pytest.approx(203.0)
+    assert placement.tower_bounds.right <= 256.0
+    assert placement.tower_bounds.top <= 256.0
     model_brim_right = placement.model_bounds.right + 5.0
-    assert placement.tower_bounds.left - model_brim_right >= 7.5 - 1e-6
+    assert placement.tower_bounds.left - model_brim_right >= 8.0 - 1e-6
 
 
 def test_kobra_3_v2_reserves_anycubic_native_tower_envelope() -> None:

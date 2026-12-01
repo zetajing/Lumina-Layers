@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import errno
+import math
+import weakref
 import json
 import os
 import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
 from core.filament_display import filament_display
+from core.errors import MaterialSyncBusyError
 from . import material_files, material_package
 
 _MATERIAL_REGISTRY_AMBIGUOUS_LOCAL_MATCH_FAILURE_DETAIL = (
@@ -24,7 +27,20 @@ _MATERIAL_SYNC_INDEX_SCHEMA_VERSION = "1.0"
 
 _MATERIAL_SYNC_REFRESH_LOCK_FILENAME = "refresh.lock"
 
-_MATERIAL_SYNC_LOCK_STALE_SECONDS = 2 * 60 * 60
+_MATERIAL_SYNC_LOCK_WAIT_SECONDS = 15.0
+
+
+class _MaterialSyncLockState:
+    """One thread owner and one kernel descriptor per canonical library path."""
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+        self.fd: int | None = None
+
+
+_MATERIAL_SYNC_LOCK_GUARD = threading.Lock()
+_MATERIAL_SYNC_LOCK_STATES: weakref.WeakValueDictionary[str, _MaterialSyncLockState] = weakref.WeakValueDictionary()
 
 _MATERIAL_SYNC_STATUS_CACHE_TTL_S = 5 * 60
 
@@ -83,20 +99,38 @@ def _material_sync_signature(entry: dict[str, Any]) -> tuple[str, str] | None:
     return local_directory, content_hash
 
 
-def _installed_package_identities(target_root: Path) -> dict[tuple[str, str], tuple[str, str]]:
-    """Return installed IDs and revisions keyed by their directory and content."""
+def catalog_material_source(entry: dict[str, Any]) -> str | None:
+    """Return the catalog relationship recorded for a material's revision."""
+    source = entry.get("source")
+    if source in ("catalog", "registry_adopted"):
+        return source
+    channel = entry.get("channel")
+    if (
+        source in (None, "package")
+        and isinstance(channel, str)
+        and channel not in ("local", "manual")
+        and re.fullmatch(r"[a-z0-9_-]+", channel)
+    ):
+        return "catalog"
+    return None
+
+
+def _installed_package_identities(target_root: Path) -> dict[tuple[str, str], tuple[str, str, str, str | None]]:
+    """Return unambiguous identities and catalog relationships for backup."""
     installed = _load_material_sync_index(target_root).get("installed")
     if not isinstance(installed, dict):
         return {}
 
-    identities: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    identities: dict[tuple[str, str], set[tuple[str, str, str, str | None]]] = {}
     for material_id, entry in installed.items():
         if not isinstance(entry, dict):
             continue
         signature = _material_sync_signature(entry)
         revision_id = entry.get("revision_id")
         if signature and material_id.strip() and isinstance(revision_id, str) and revision_id.strip():
-            identities.setdefault(signature, set()).add((material_id, revision_id))
+            source = catalog_material_source(entry)
+            channel = str(entry.get("channel") or "manual") if source else "manual"
+            identities.setdefault(signature, set()).add((material_id, revision_id, channel, source))
     return {
         signature: next(iter(matches))
         for signature, matches in identities.items()
@@ -172,6 +206,7 @@ def _material_sync_binding_projection(index: dict[str, Any]) -> dict[str, Any]:
             "content_hash": str(raw_entry.get("content_hash") or ""),
             "channel": str(raw_entry.get("channel") or ""),
             "source": str(raw_entry.get("source") or ""),
+            "catalog_source": catalog_material_source(raw_entry),
             "local_directory": str(raw_entry.get("local_directory") or ""),
         }
 
@@ -553,11 +588,17 @@ def _record_material_sync_entries(
             previous_revision_id = str(previous_entry.get("revision_id") or "")
             if previous_revision_id:
                 material_revisions[previous_revision_id] = dict(previous_entry)
+        backup_source = package.get("catalog_source")
+        entry_source = (
+            backup_source
+            if source == "package" and backup_source in ("catalog", "registry_adopted")
+            else source
+        )
         next_entry = {
             "revision_id": str(package["revision_id"]),
             "content_hash": str(package["content_hash"]),
             "channel": str(package.get("channel") or "manual"),
-            "source": source,
+            "source": entry_source,
             "local_directory": material_files._relative_directory_name(target_root, destination_dir),
             "display_brand": str(display.get("brand") or ""),
             "display_name": str(display.get("material_name") or destination_dir.name),
@@ -832,65 +873,146 @@ def _material_sync_revision_entry_path(
     return None
 
 
+def _link_existing_catalog_revisions(
+    *, target_root: Path, matches: list[tuple[dict[str, Any], Path]],
+) -> None:
+    """Link active legacy entries after confirming their on-disk revisions."""
+    if not matches:
+        return
+    index = _load_material_sync_index(target_root)
+    installed = index.get("installed")
+    if not isinstance(installed, dict):
+        return
+    revisions = index.get("revisions")
+    changed = False
+    for package, material_dir in matches:
+        material_id = str(package["material_id"])
+        entry = installed.get(material_id)
+        if (
+            not isinstance(entry, dict)
+            or catalog_material_source(entry) is not None
+            or _material_sync_revision_entry_path(target_root=target_root, entry=entry, package=package) != material_dir
+        ):
+            continue
+        fields = {
+            "source": "registry_adopted",
+            "channel": str(package.get("channel") or entry.get("channel") or "manual"),
+        }
+        entry.update(fields)
+        if isinstance(revisions, dict) and isinstance(history := revisions.get(material_id), dict):
+            previous = history.get(str(package["revision_id"]))
+            if isinstance(previous, dict) and _material_sync_signature(previous) == _material_sync_signature(entry):
+                previous.update(fields)
+        changed = True
+    if changed:
+        _write_material_sync_index(target_root, index)
+
+
 class _MaterialSyncRefreshFileLock:
-    """Best-effort cross-process lock for one materials root refresh.
-    单个 materials 根目录刷新用的跨进程锁。
+    """Bounded, thread-reentrant transaction lock with kernel-owned lifetime.
+
+    The inode is permanent: unlinking a locked file would let another process
+    lock a different inode and enter the same transaction concurrently. Nested
+    contexts share the outer descriptor until the last matching exit.
     """
 
-    def __init__(self, target_root: Path) -> None:
-        self._sync_dir = target_root / "_sync"
-        self._lock_path = self._sync_dir / _MATERIAL_SYNC_REFRESH_LOCK_FILENAME
-        self._fd: int | None = None
+    def __init__(self, target_root: Path, *, timeout_s: float | None = None) -> None:
+        self._lock_path = target_root.resolve() / "_sync" / _MATERIAL_SYNC_REFRESH_LOCK_FILENAME
+        self._entries = 0
+        self._owner_thread_id: int | None = None
+        if timeout_s is None:
+            try:
+                timeout_s = float(os.environ.get("LUMINA_MATERIAL_SYNC_LOCK_TIMEOUT_S", "15"))
+            except ValueError:
+                timeout_s = _MATERIAL_SYNC_LOCK_WAIT_SECONDS
+        self._timeout_s = max(0.0, timeout_s) if math.isfinite(timeout_s) else _MATERIAL_SYNC_LOCK_WAIT_SECONDS
+        with _MATERIAL_SYNC_LOCK_GUARD:
+            key = os.path.normcase(str(self._lock_path))
+            state = _MATERIAL_SYNC_LOCK_STATES.get(key)
+            if state is None:
+                state = _MaterialSyncLockState()
+                _MATERIAL_SYNC_LOCK_STATES[key] = state
+            self._state = state
 
     def __enter__(self) -> "_MaterialSyncRefreshFileLock":
-        self._sync_dir.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self._timeout_s
+        state = self._state
+        if not state.rlock.acquire(timeout=self._timeout_s):
+            raise MaterialSyncBusyError()
         try:
-            self._fd = os.open(
-                str(self._lock_path),
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            )
-        except FileExistsError as exc:
-            if self._is_stale_lock():
+            if state.depth == 0:
+                state.fd = self._acquire_file_lock(deadline)
+            state.depth += 1
+            self._entries += 1
+            self._owner_thread_id = threading.get_ident()
+            return self
+        except BaseException:
+            state.rlock.release()
+            raise
+
+    def _acquire_file_lock(self, deadline: float) -> int:
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        held = False
+        try:
+            # Windows byte locks may extend past EOF. Acquire first, then write:
+            # pre-filling an empty file races another process's first lock.
+            while True:
                 try:
-                    self._lock_path.unlink()
-                except OSError as unlink_exc:
-                    raise RuntimeError(
-                        "Material sync refresh is already running"
-                    ) from unlink_exc
-                return self.__enter__()
-            raise RuntimeError("Material sync refresh is already running") from exc
-        lock_payload = json.dumps(
-            {"pid": os.getpid(), "created_at": material_files._now_iso()},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        os.write(self._fd, lock_payload)
-        return self
+                    if os.name == "nt":
+                        import msvcrt
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise MaterialSyncBusyError() from exc
+                    time.sleep(min(.025, remaining))
+            payload = json.dumps({"pid": os.getpid(), "created_at": material_files._now_iso()}).encode("utf-8")
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, payload)
+            os.ftruncate(fd, len(payload))
+            return fd
+        except BaseException:
+            self._close_file_lock(fd, held=held)
+            raise
+
+    @staticmethod
+    def _close_file_lock(fd: int, *, held: bool) -> None:
+        try:
+            if held and os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            # Closing releases flock on POSIX and also releases a Windows lock
+            # if the explicit unlock failed. Never unlink the permanent inode.
+            os.close(fd)
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        if self._fd is not None:
-            try:
-                os.close(self._fd)
-            finally:
-                self._fd = None
+        if self._entries == 0:
+            return
+        if self._owner_thread_id != threading.get_ident():
+            raise RuntimeError("A material transaction must be released by its owning thread")
+        state = self._state
+        self._entries -= 1
+        state.depth -= 1
         try:
-            self._lock_path.unlink()
-        except FileNotFoundError:
-            pass
-
-    def _is_stale_lock(self) -> bool:
-        try:
-            raw_stale_seconds = os.environ.get(
-                "LUMINA_MATERIAL_SYNC_LOCK_STALE_S",
-                str(_MATERIAL_SYNC_LOCK_STALE_SECONDS),
-            )
-            stale_seconds = max(1.0, float(raw_stale_seconds))
-        except ValueError:
-            stale_seconds = float(_MATERIAL_SYNC_LOCK_STALE_SECONDS)
-        try:
-            lock_age = datetime.now(timezone.utc).timestamp() - self._lock_path.stat().st_mtime
-        except OSError:
-            return False
-        return lock_age > stale_seconds
+            if state.depth == 0:
+                fd, state.fd = state.fd, None
+                if fd is not None:
+                    self._close_file_lock(fd, held=True)
+        finally:
+            if self._entries == 0:
+                self._owner_thread_id = None
+            state.rlock.release()
 
 
 def rollback_material_sync_revision(
@@ -916,47 +1038,48 @@ def rollback_material_sync_revision(
     if not cleaned_material_id or not cleaned_revision_id:
         raise ValueError("material_id and revision_id are required")
     target_root = Path(materials_dir or material_files.MATERIALS_DIR)
-    index = _load_material_sync_index(target_root)
-    installed = index.setdefault("installed", {})
-    revisions = index.setdefault("revisions", {})
-    if not isinstance(installed, dict) or not isinstance(revisions, dict):
-        raise ValueError("Material sync index is invalid")
-    material_revisions = revisions.get(cleaned_material_id)
-    if not isinstance(material_revisions, dict):
-        raise FileNotFoundError(
-            f"Material sync revision not found: {cleaned_material_id}/{cleaned_revision_id}"
+    with _MaterialSyncRefreshFileLock(target_root):
+        index = _load_material_sync_index(target_root)
+        installed = index.setdefault("installed", {})
+        revisions = index.setdefault("revisions", {})
+        if not isinstance(installed, dict) or not isinstance(revisions, dict):
+            raise ValueError("Material sync index is invalid")
+        material_revisions = revisions.get(cleaned_material_id)
+        if not isinstance(material_revisions, dict):
+            raise FileNotFoundError(
+                f"Material sync revision not found: {cleaned_material_id}/{cleaned_revision_id}"
+            )
+        target_entry = material_revisions.get(cleaned_revision_id)
+        if not isinstance(target_entry, dict):
+            raise FileNotFoundError(
+                f"Material sync revision not found: {cleaned_material_id}/{cleaned_revision_id}"
+            )
+        local_directory = material_files._normalize_relative_directory_name(
+            str(target_entry.get("local_directory") or "")
         )
-    target_entry = material_revisions.get(cleaned_revision_id)
-    if not isinstance(target_entry, dict):
-        raise FileNotFoundError(
-            f"Material sync revision not found: {cleaned_material_id}/{cleaned_revision_id}"
-        )
-    local_directory = material_files._normalize_relative_directory_name(
-        str(target_entry.get("local_directory") or "")
-    )
-    material_dir = target_root / local_directory
-    if not (material_dir / "material.json").is_file():
-        raise FileNotFoundError(
-            f"Material sync rollback target is missing material.json: {local_directory}"
-        )
+        material_dir = target_root / local_directory
+        if not (material_dir / "material.json").is_file():
+            raise FileNotFoundError(
+                f"Material sync rollback target is missing material.json: {local_directory}"
+            )
 
-    current_entry = installed.get(cleaned_material_id)
-    if isinstance(current_entry, dict):
-        current_revision_id = str(current_entry.get("revision_id") or "")
-        if current_revision_id:
-            material_revisions[current_revision_id] = dict(current_entry)
+        current_entry = installed.get(cleaned_material_id)
+        if isinstance(current_entry, dict):
+            current_revision_id = str(current_entry.get("revision_id") or "")
+            if current_revision_id:
+                material_revisions[current_revision_id] = dict(current_entry)
 
-    next_entry = dict(target_entry)
-    next_entry["revision_id"] = cleaned_revision_id
-    next_entry["updated_at"] = material_files._now_iso()
-    material_revisions[cleaned_revision_id] = dict(next_entry)
-    installed[cleaned_material_id] = next_entry
-    index["last_sync_at"] = next_entry["updated_at"]
-    _write_material_sync_index(target_root, index)
-    return {
-        "material_id": cleaned_material_id,
-        "revision_id": cleaned_revision_id,
-        "content_hash": str(next_entry.get("content_hash") or ""),
-        "channel": str(next_entry.get("channel") or ""),
-        "local_directory": local_directory,
-    }
+        next_entry = dict(target_entry)
+        next_entry["revision_id"] = cleaned_revision_id
+        next_entry["updated_at"] = material_files._now_iso()
+        material_revisions[cleaned_revision_id] = dict(next_entry)
+        installed[cleaned_material_id] = next_entry
+        index["last_sync_at"] = next_entry["updated_at"]
+        _write_material_sync_index(target_root, index)
+        return {
+            "material_id": cleaned_material_id,
+            "revision_id": cleaned_revision_id,
+            "content_hash": str(next_entry.get("content_hash") or ""),
+            "channel": str(next_entry.get("channel") or ""),
+            "local_directory": local_directory,
+        }

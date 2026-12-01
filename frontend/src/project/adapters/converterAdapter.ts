@@ -15,6 +15,7 @@ import {
   type ProjectConverterSettings,
 } from "../../stores/converter/project";
 import { previewResultState } from "../../stores/converter/previewResult";
+import { startPublishedPreviewGlb } from "../../stores/converter/previewArtifacts";
 import { externalSpoolPaletteKey } from "../../stores/converter/nativeMaterialSelection";
 import { editorMutationPending } from "../../stores/converter/editorRuntime";
 import { buildPreviewParams } from "../../stores/converter/requests";
@@ -22,6 +23,7 @@ import { buildConversionSourceParams } from "../../stores/converter/sources";
 import type { ConverterState } from "../../stores/converter/types";
 import { DEFAULT_SETTINGS, useSettingsStore, withExternalSpoolSelection } from "../../stores/settingsStore";
 import { rememberDerivedImageSource, resolveSourceFile } from "../../utils/sourceFileOrigins";
+import { getSvgImageRotation, restoreSvgImageRotation, SVG_ROTATION_MODEL_VERSION, type ImageRotationDegrees } from "../../utils/imageRotation";
 import { fileAsset, projectFile } from "../assets";
 import { newProjectIdentity } from "../identity";
 import { captureConverterResources, captureProjectTemplate, restoreProjectTemplate } from "../resources";
@@ -40,9 +42,15 @@ export interface ConverterPayload {
   nativeBrand: NativeBrandGroup | null;
   editor: { hadPreview: boolean; batchMode: boolean; enableCrop: boolean; brushSizePx: number; colorRangeTolerance: number; preferredSizeAxis: "width" | "height"; selectionTool: ConverterState["selectionTool"] };
   workshopSource: ConverterState["workshopSource"];
+  imageRotations?: Record<string, { version: typeof SVG_ROTATION_MODEL_VERSION; source: string; degrees: ImageRotationDegrees }>;
 }
 
-type PreparedConverter = PreparedProjectRestore & { state: ConverterState; freshSessionId: string | null; templateSessionId: string | null };
+type PreparedConverter = PreparedProjectRestore & {
+  state: ConverterState;
+  freshSessionId: string | null;
+  templateSessionId: string | null;
+  submittedSmooth: boolean | null;
+};
 
 function json<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -73,6 +81,15 @@ function payloadOf(document: WorkflowDocument): ConverterPayload {
   }
   for (const ref of [...Object.values(value.files).filter((ref) => !Array.isArray(ref)), ...value.files.batch]) {
     if (ref !== null && (typeof ref !== "string" || !document.resourceRefs.includes(ref))) throw new Error("Invalid converter resource reference");
+  }
+  if (value.imageRotations !== undefined) {
+    if (!value.imageRotations || typeof value.imageRotations !== "object" || Array.isArray(value.imageRotations)) throw new Error("Invalid SVG rotation source");
+    const imageRefs = new Set([value.files.primary, ...value.files.batch]);
+    for (const [ref, rotation] of Object.entries(value.imageRotations)) {
+      if (!imageRefs.has(ref) || !rotation || rotation.version !== SVG_ROTATION_MODEL_VERSION || typeof rotation.source !== "string"
+        || rotation.source === ref || !document.resourceRefs.includes(rotation.source)
+        || ![90, 180, 270].includes(rotation.degrees)) throw new Error("Invalid SVG rotation source");
+    }
   }
   for (const key of PROJECT_SETTING_KEYS) {
     const actual = value.settings[key];
@@ -115,6 +132,21 @@ async function capture(options: { allowGenerating?: boolean } = {}) {
     batch: [],
   };
   for (const [index, file] of state.batchFiles.entries()) files.batch.push((await add(`batch-${index}`, file))!);
+  const images: Array<[string, File]> = state.batchFiles.map((file, index) => [files.batch[index], file]);
+  if (files.primary && state.imageFile) images.push([files.primary, state.imageFile]);
+  const sourceRefs = new Map(images.map(([ref, file]) => [file, ref]));
+  if (files.original && original) sourceRefs.set(original, files.original);
+  const imageRotations: NonNullable<ConverterPayload["imageRotations"]> = {};
+  for (const [ref, file] of images) {
+    const rotation = getSvgImageRotation(file);
+    if (!rotation || rotation.degrees === 0) continue;
+    let source = sourceRefs.get(rotation.source);
+    if (!source) {
+      source = (await add(`rotation-source-${sourceRefs.size}`, rotation.source))!;
+      sourceRefs.set(rotation.source, source);
+    }
+    imageRotations[ref] = { version: SVG_ROTATION_MODEL_VERSION, source, degrees: rotation.degrees };
+  }
   const payload: ConverterPayload = {
     recipe: exportConverterRecipe(state, settings),
     settings: { ...captureProjectSettings(settings), custom3mfTemplateId: files.template ? null : settings.custom3mfTemplateId }, files,
@@ -122,6 +154,7 @@ async function capture(options: { allowGenerating?: boolean } = {}) {
     nativeBrand: portableNativeBrand(state),
     editor: { hadPreview: Boolean(state.sessionId), batchMode: state.batchMode, enableCrop: state.enableCrop, brushSizePx: state.brushSizePx, colorRangeTolerance: state.colorRangeTolerance, preferredSizeAxis: state.preferredSizeAxis, selectionTool: state.selectionTool },
     workshopSource: state.workshopSource,
+    ...(Object.keys(imageRotations).length ? { imageRotations } : {}),
   };
   return {
     document: { documentId: "converter.main", kind: KIND, schemaVersion: SCHEMA, payload: json(payload) as unknown as JsonObject, inputRevisionIds: [], resourceRefs: assets.map((asset) => asset.assetId), requiredCapabilities: ["converter.recipe-v5"] },
@@ -136,7 +169,17 @@ async function prepareRestore(snapshot: ProjectSnapshot, context: ProjectRestore
   if (!document) throw new Error("Converter document is missing");
   const payload = payloadOf(document);
   const files = payload.files;
-  const image = projectFile(snapshot, files.primary);
+  const imageFiles = new Map<string, File>();
+  const imageFile = (ref: string | null): File | null => {
+    if (!ref) return null;
+    if (!imageFiles.has(ref)) imageFiles.set(ref, projectFile(snapshot, ref)!);
+    return imageFiles.get(ref)!;
+  };
+  const image = imageFile(files.primary);
+  for (const [ref, rotation] of Object.entries(payload.imageRotations ?? {})) {
+    await restoreSvgImageRotation(imageFile(ref)!, imageFile(rotation.source)!, rotation.degrees);
+    assertRestoreIsCurrent(context);
+  }
   const heightmap = projectFile(snapshot, files.heightmap);
   const editorFile = projectFile(snapshot, files.editor);
   const lut = projectFile(snapshot, files.lut);
@@ -163,7 +206,7 @@ async function prepareRestore(snapshot: ProjectSnapshot, context: ProjectRestore
       ),
     },
     projectLutFile: lut, projectMaterialArchiveFile: materials,
-    batchFiles: files.batch.map((id) => projectFile(snapshot, id)!),
+    batchFiles: files.batch.map((id) => imageFile(id)!),
     batchMode: payload.editor.batchMode,
     enableCrop: payload.editor.enableCrop, brushSizePx: payload.editor.brushSizePx,
     colorRangeTolerance: payload.editor.colorRangeTolerance,
@@ -184,6 +227,7 @@ async function prepareRestore(snapshot: ProjectSnapshot, context: ProjectRestore
   }
   let freshSessionId: string | null = null;
   let templateSessionId: string | null = null;
+  let submittedSmooth: boolean | null = null;
   try {
     const template = projectFile(snapshot, files.template ?? null);
     if (template) {
@@ -211,7 +255,9 @@ async function prepareRestore(snapshot: ProjectSnapshot, context: ProjectRestore
     if (image && payload.editor.hadPreview) {
       const source = buildConversionSourceParams(state);
       if (!source) throw new Error("Project color source is incomplete");
-      const preview = await convertPreview(image, buildPreviewParams(state, resolveConverterSettings(state, useSettingsStore.getState()), source, state.replacement_regions), undefined, { lut, materials, editor: editorFile });
+      const params = buildPreviewParams(state, useSettingsStore.getState(), source, state.replacement_regions);
+      submittedSmooth = params.enable_smooth_vector_preview;
+      const preview = await convertPreview(image, params, undefined, { lut, materials, editor: editorFile });
       freshSessionId = preview.session_id;
       assertRestoreIsCurrent(context);
       state = { ...state, ...previewResultState(state, preview) };
@@ -233,7 +279,7 @@ async function prepareRestore(snapshot: ProjectSnapshot, context: ProjectRestore
       }
     }
     assertRestoreIsCurrent(context);
-    return { snapshot, document, state, freshSessionId, templateSessionId, rollbackState: previous };
+    return { snapshot, document, state, freshSessionId, templateSessionId, submittedSmooth, rollbackState: previous };
   } catch (error) {
     if (freshSessionId) await closeSession(freshSessionId);
     if (templateSessionId) await closeSession(templateSessionId);
@@ -262,7 +308,10 @@ export function createConverterProjectAdapter(): ProjectAdapter {
     commitRestore: (prepared, context) => {
       assertRestoreIsCurrent(context);
       const { state, snapshot, document } = prepared as PreparedConverter;
-      const original = projectFile(snapshot, payloadOf(document).files.original);
+      const payload = payloadOf(document);
+      const rotation = getSvgImageRotation(state.imageFile);
+      const original = rotation && payload.imageRotations?.[payload.files.primary ?? ""]?.source === payload.files.original
+        ? rotation.source : projectFile(snapshot, payload.files.original);
       if (state.imageFile && original) rememberDerivedImageSource(state.imageFile, original);
       state.imagePreviewUrl = state.imageFile ? URL.createObjectURL(state.imageFile) : null;
       state.modelSurfacePreviewUrl = state.modelSurfaceFile ? URL.createObjectURL(state.modelSurfaceFile) : null;
@@ -287,7 +336,10 @@ export function createConverterProjectAdapter(): ProjectAdapter {
       // Start derived work only after every workspace has committed. A failed
       // multi-workspace restore must never publish its temporary 3D result.
       const current = useConverterStore.getState();
-      if (current.sessionId && !current.previewGlbUrl) current._pollAsyncGlb();
+      const { freshSessionId, submittedSmooth } = prepared as PreparedConverter;
+      if (current.sessionId === freshSessionId && submittedSmooth !== null) {
+        startPublishedPreviewGlb(current, submittedSmooth);
+      }
     },
   };
 }

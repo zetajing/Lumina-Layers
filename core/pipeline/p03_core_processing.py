@@ -18,11 +18,13 @@ import time
 import numpy as np
 
 from config import (
+    MIN_PRINTABLE_ALPHA,
     SVG_PIXELS_PER_MM_DEFAULT,
     ModelingMode,
     normalize_svg_pixels_per_mm,
 )
 from core.material_layer_fallback_policy import should_run_cross_n_fallback
+from core.print_layers import resolve_layer_height_mm
 from core.pipeline.processing_ops.color_histogram import count_visible_rgb
 
 _log = get_logger(__name__)
@@ -243,7 +245,7 @@ def _run_material_archive_branch(ctx: dict) -> dict:
     dynamic_max_layer_count = ctx.get("material_max_layer_count", 10)
     dynamic_delta_e00_tolerance = ctx.get("material_delta_e00_tolerance", 0.5)
     layer_count = fixed_layer_count
-    layer_height_mm = float(ctx.get("layer_height_mm") or 0.08)
+    layer_height_mm = resolve_layer_height_mm(ctx)
     substrate = str(ctx.get("material_substrate") or "white")
     requested_grid = int(ctx.get("grid_resolution") or DEFAULT_GRID_RESOLUTION)
 
@@ -357,7 +359,7 @@ def _run_material_archive_branch(ctx: dict) -> dict:
     del img
     rgb_arr = img_arr[:, :, :3]
     alpha_arr = img_arr[:, :, 3]
-    mask_transparent = alpha_arr < 10
+    mask_transparent = alpha_arr < MIN_PRINTABLE_ALPHA
     mask_solid = ~mask_transparent
     modeling_mode_value = getattr(modeling_mode, "value", modeling_mode)
     is_pixel_raster = (
@@ -1127,6 +1129,7 @@ def run(ctx: dict) -> dict:
     ctx['mask_solid'] = mask_solid
     ctx['target_w'] = target_w
     ctx['target_h'] = target_h
+    ctx['pixel_scale'] = result.get('pixel_scale')
     ctx['debug_data'] = result.get('debug_data') if isinstance(result, dict) else None
     ctx['quantized_image'] = quantized_image
     if quantized_image is not None:

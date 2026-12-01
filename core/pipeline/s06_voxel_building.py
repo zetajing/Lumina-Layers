@@ -16,6 +16,7 @@ import time
 import numpy as np
 
 from config import PrinterConfig, get_source_kind
+from core.print_layers import resolve_coating_height_mm, resolve_layer_height_mm
 
 _log = get_logger(__name__)
 
@@ -44,18 +45,12 @@ def _update_bambu_base_layer_ctx_from_voxels(
         thickness_mm (float): Requested or quantized backing thickness in millimetres.
             （请求值或量化后的底板厚度，单位毫米）
     """
-    layer_h = PrinterConfig.LAYER_HEIGHT
+    layer_h = resolve_layer_height_mm(ctx)
     backing_layer_count = max(1, int(round(float(thickness_mm) / layer_h)))
     base_height_mm = backing_layer_count * layer_h
-    coating_layers = 0
-    if bool(ctx.get("enable_coating", False)):
-        try:
-            coating_height_mm = float(ctx.get("coating_height_mm", layer_h))
-        except (TypeError, ValueError):
-            coating_height_mm = layer_h
-        if np.isfinite(coating_height_mm) and coating_height_mm > 0:
-            coating_layers = max(1, int(round(coating_height_mm / layer_h)))
-    color_height_mm = (max(0, int(num_layers)) + coating_layers) * layer_h
+    color_height_mm = max(0, int(num_layers)) * layer_h
+    if ctx.get("enable_coating"):
+        color_height_mm += resolve_coating_height_mm(ctx.get("coating_height_mm"))
 
     structure_mode_text = str(structure_mode or "")
     color_mode_text = str(color_mode or "")
@@ -148,9 +143,8 @@ def _convert_centered_fridge_coords_to_raw_mm(
 def _build_fridge_magnet_footprint_mask(mask_solid: np.ndarray, pixel_scale: float, magnet: dict) -> np.ndarray:
     """Build a 2D raster mask for a fridge-magnet cavity footprint."""
     target_h, target_w = mask_solid.shape
-    footprint_mask = np.zeros((target_h, target_w), dtype=bool)
     if pixel_scale <= 0:
-        return footprint_mask
+        return np.zeros_like(mask_solid, dtype=bool)
 
     center_raw_x, center_raw_y = _convert_centered_fridge_coords_to_raw_mm(
         mask_solid,
@@ -161,26 +155,29 @@ def _build_fridge_magnet_footprint_mask(mask_solid: np.ndarray, pixel_scale: flo
 
     xs_mm = (np.arange(target_w, dtype=np.float64) + 0.5) * pixel_scale
     ys_mm = (target_h - np.arange(target_h, dtype=np.float64) - 0.5) * pixel_scale
-    grid_x_mm, grid_y_mm = np.meshgrid(xs_mm, ys_mm)
+    dx = xs_mm[np.newaxis, :] - center_raw_x
+    dy = ys_mm[:, np.newaxis] - center_raw_y
 
     shape = str(magnet.get("shape", "") or "").lower()
     if shape == "round":
         diameter_mm = float(magnet.get("diameter_mm") or 0.0)
         if diameter_mm <= 0:
-            return footprint_mask
+            return np.zeros_like(mask_solid, dtype=bool)
         radius_mm = diameter_mm / 2.0
-        footprint_mask = (grid_x_mm - center_raw_x) ** 2 + (grid_y_mm - center_raw_y) ** 2 <= radius_mm**2 + 1e-12
+        footprint_mask = dx**2 + dy**2 <= radius_mm**2 + 1e-12
     elif shape == "rect":
         width_mm = float(magnet.get("width_mm") or 0.0)
         height_mm = float(magnet.get("height_mm") or 0.0)
         if width_mm <= 0 or height_mm <= 0:
-            return footprint_mask
+            return np.zeros_like(mask_solid, dtype=bool)
         half_width_mm = width_mm / 2.0
         half_height_mm = height_mm / 2.0
         footprint_mask = (
-            (np.abs(grid_x_mm - center_raw_x) <= half_width_mm + 1e-9)
-            & (np.abs(grid_y_mm - center_raw_y) <= half_height_mm + 1e-9)
+            (np.abs(dx) <= half_width_mm + 1e-9)
+            & (np.abs(dy) <= half_height_mm + 1e-9)
         )
+    else:
+        return np.zeros_like(mask_solid, dtype=bool)
 
     return footprint_mask & mask_solid
 
@@ -211,21 +208,25 @@ def _resolve_fridge_cavity_z_range(
     return (cavity_z_start, cavity_z_end)
 
 
-def _resolve_min_fridge_spacer_thick(fridge_magnets: list[dict] | None) -> float:
+def _resolve_min_fridge_spacer_thick(
+    fridge_magnets: list[dict] | None,
+    *,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
+) -> float:
     """Return the minimum backing thickness required after layer quantization."""
     if not fridge_magnets:
         return 0.0
 
-    shell_layers = max(1, int(round(0.4 / PrinterConfig.LAYER_HEIGHT)))
+    shell_layers = max(1, int(round(0.4 / layer_height_mm)))
     required_layers = shell_layers
     for magnet in fridge_magnets:
         thickness_mm = float(magnet.get("thickness_mm") or 0.0)
         if thickness_mm <= 0:
             continue
-        cavity_layers = max(1, int(round(thickness_mm / PrinterConfig.LAYER_HEIGHT)))
+        cavity_layers = max(1, int(round(thickness_mm / layer_height_mm)))
         required_layers = max(required_layers, shell_layers + cavity_layers)
 
-    return required_layers * PrinterConfig.LAYER_HEIGHT
+    return required_layers * layer_height_mm
 
 
 def _build_uniform_backing_z_maps(
@@ -250,12 +251,14 @@ def _carve_fridge_magnet_cavities(
     pixel_scale: float,
     backing_metadata: dict,
     fridge_magnets: list[dict] | None,
+    *,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ) -> np.ndarray:
-    """Carve blind fridge-magnet cavities into backing voxels only."""
+    """Cut backing at physical layer boundaries, including inside a compact slab."""
     if not fridge_magnets:
         return full_matrix
 
-    shell_layers = max(1, int(round(0.4 / PrinterConfig.LAYER_HEIGHT)))
+    shell_layers = max(1, int(round(0.4 / layer_height_mm)))
     backing_z_min_map = backing_metadata.get("backing_z_min_map")
     backing_z_max_map = backing_metadata.get("backing_z_max_map")
     if backing_z_min_map is None or backing_z_max_map is None:
@@ -265,37 +268,71 @@ def _carve_fridge_magnet_cavities(
             int(backing_metadata["backing_z_range"][1]),
         )
 
+    cuts: list[tuple[int, int, dict]] = []
     for magnet in fridge_magnets:
         thickness_mm = float(magnet.get("thickness_mm") or 0.0)
-        cavity_layers = max(1, int(round(thickness_mm / PrinterConfig.LAYER_HEIGHT)))
+        cavity_layers = max(1, int(round(thickness_mm / layer_height_mm)))
         cavity_z_range = _resolve_fridge_cavity_z_range(
             backing_metadata["backing_z_range"],
             shell_layers,
             cavity_layers,
         )
-        if cavity_z_range is None:
-            continue
+        if cavity_z_range is not None:
+            start, end = cavity_z_range
+            cuts.append((start, end + 1, magnet))
 
+    edges = backing_metadata.get("voxel_z_edges")
+    if edges is None:
+        edges = np.arange(len(full_matrix) + 1)
+    elif cuts:
+        # Variable-height relief is still dense here. Uniform backing needs
+        # a new boundary at each cavity floor or roof inside its slab.
+        cut_edges = [z for start, stop, _ in cuts for z in (start, stop)]
+        split_edges = np.union1d(edges, cut_edges)
+        if len(split_edges) != len(edges):
+            source_planes = np.searchsorted(edges, split_edges[:-1], side="right") - 1
+            full_matrix = full_matrix[source_planes]
+            edges = split_edges
+            backing_metadata["voxel_z_edges"] = edges
+
+    for start, stop, magnet in cuts:
         footprint_mask = _build_fridge_magnet_footprint_mask(mask_solid, pixel_scale, magnet)
+        footprint_mask &= backing_z_min_map >= 0
         if not np.any(footprint_mask):
             continue
-
-        cavity_z_start, cavity_z_end = cavity_z_range
-        backing_slice = full_matrix[cavity_z_start : cavity_z_end + 1]
-        z_indices = np.arange(cavity_z_start, cavity_z_end + 1, dtype=int)[:, np.newaxis, np.newaxis]
-        carve_mask = (
-            footprint_mask[np.newaxis, :, :]
-            & (backing_z_min_map[np.newaxis, :, :] >= 0)
-            & (z_indices >= backing_z_min_map[np.newaxis, :, :])
-            & (z_indices <= backing_z_max_map[np.newaxis, :, :])
-        )
-        full_matrix[cavity_z_start : cavity_z_end + 1] = np.where(
-            carve_mask,
-            -1,
-            backing_slice,
-        )
+        first, past_last = np.searchsorted(edges, (start, stop))
+        for plane in range(first, past_last):
+            z = edges[plane]
+            in_backing = (backing_z_min_map <= z) & (z <= backing_z_max_map)
+            full_matrix[plane, footprint_mask & in_backing] = -1
 
     return full_matrix
+
+
+def _coalesce_carved_planes(volume: np.ndarray, backing_metadata: dict) -> np.ndarray:
+    """Store one complete label plane per consecutive run after all cuts."""
+    starts = [0]
+    for index in range(1, len(volume)):
+        if not np.array_equal(volume[index], volume[index - 1]):
+            starts.append(index)
+    if len(starts) == len(volume):
+        return volume
+
+    edges = backing_metadata.get("voxel_z_edges")
+    boundaries = np.asarray([*starts, len(volume)], dtype=np.int64)
+    backing_metadata["voxel_z_edges"] = boundaries if edges is None else edges[boundaries]
+    return volume[starts]
+
+
+def _compact_label_dtype(material_matrix: np.ndarray, backing_color_id: int) -> np.dtype:
+    """Preserve signed material labels, widening only for a larger backing ID."""
+    dtype = material_matrix.dtype
+    if dtype.kind != "i":
+        return np.dtype(int)
+    limits = np.iinfo(dtype)
+    if limits.min <= backing_color_id <= limits.max:
+        return dtype
+    return np.promote_types(dtype, np.min_scalar_type(backing_color_id))
 
 
 def _resolve_generation_backing_color_id(
@@ -347,6 +384,7 @@ def _build_voxel_matrix(
     backing_mask=None,
     *,
     compact_backing: bool = False,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ):
     """Build complete voxel matrix with backing layer marked using special material_id.
     构建带底板标记的完整体素矩阵。
@@ -377,12 +415,9 @@ def _build_voxel_matrix(
 
     bottom_voxels = np.transpose(material_matrix, (2, 0, 1))
 
-    spacer_layers = max(1, int(round(spacer_thick / PrinterConfig.LAYER_HEIGHT)))
+    spacer_layers = max(1, int(round(spacer_thick / layer_height_mm)))
     stored_spacer_layers = 1 if compact_backing else spacer_layers
-    label_dtype = (
-        np.result_type(material_matrix.dtype, np.min_scalar_type(backing_color_id), np.int8)
-        if compact_backing and material_matrix.dtype.kind == "i" else np.dtype(int)
-    )
+    label_dtype = _compact_label_dtype(material_matrix, backing_color_id) if compact_backing else int
 
     if "双面" in structure_mode or "Double" in structure_mode:
         top_voxels = np.transpose(material_matrix[..., ::-1], (2, 0, 1))
@@ -443,6 +478,8 @@ def _build_voxel_matrix_6layer(
     structure_mode,
     backing_color_id=0,
     backing_mask=None,
+    *,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ):
     """Build complete voxel matrix for 6-layer structures (5-Color Extended mode).
     构建 6 层体素矩阵（5-Color Extended 模式）。
@@ -464,6 +501,7 @@ def _build_voxel_matrix_6layer(
         structure_mode,
         backing_color_id=backing_color_id,
         backing_mask=backing_mask,
+        layer_height_mm=layer_height_mm,
     )
 
 
@@ -475,6 +513,7 @@ def _build_voxel_matrix_faceup(
     *,
     backing_mask: np.ndarray | None = None,
     compact_backing: bool = False,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ) -> tuple[np.ndarray, dict]:
     """Face-up voxel matrix for 5-Color Extended mode.
     面朝上体素矩阵（5-Color Extended 模式）。
@@ -510,12 +549,9 @@ def _build_voxel_matrix_faceup(
     """
     target_h, target_w, optical_layers = material_matrix.shape
     footprint = _resolve_backing_mask(backing_mask, mask_solid)
-    spacer_layers = max(1, int(round(spacer_thick / PrinterConfig.LAYER_HEIGHT)))
+    spacer_layers = max(1, int(round(spacer_thick / layer_height_mm)))
     stored_spacer_layers = 1 if compact_backing else spacer_layers
-    label_dtype = (
-        np.result_type(material_matrix.dtype, np.min_scalar_type(backing_color_id), np.int8)
-        if compact_backing and material_matrix.dtype.kind == "i" else np.dtype(int)
-    )
+    label_dtype = _compact_label_dtype(material_matrix, backing_color_id) if compact_backing else int
     full_matrix = np.full((stored_spacer_layers + optical_layers, target_h, target_w), -1, dtype=label_dtype)
 
     # Backing: solid block at the bottom
@@ -561,6 +597,7 @@ def _build_relief_voxel_matrix(
     height_identity_rgb=None,
     *,
     backing_mask: np.ndarray | None = None,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ):
     """Build 2.5D relief voxel matrix with per-color or per-pixel variable heights.
     构建 2.5D 浮雕体素矩阵，支持按颜色或按像素的可变高度。
@@ -616,7 +653,7 @@ def _build_relief_voxel_matrix(
     OPTICAL_LAYERS = int(material_matrix.shape[2])
     if OPTICAL_LAYERS <= 0:
         raise ValueError("material_matrix must contain at least one optical layer")
-    layer_height = PrinterConfig.LAYER_HEIGHT
+    layer_height = layer_height_mm
     OPTICAL_THICKNESS_MM = OPTICAL_LAYERS * layer_height
 
     _log.debug(f"Building 2.5D relief voxel matrix...")
@@ -648,11 +685,11 @@ def _build_relief_voxel_matrix(
     else:
         occupied = mask_solid | footprint if backing_mask is not None else mask_solid
         max_height_mm = np.max(pixel_heights[occupied]) if np.any(occupied) else default_height
-    max_z_layers = max(OPTICAL_LAYERS + 1, int(np.ceil(max_height_mm / layer_height)))
+    max_z_layers = max(OPTICAL_LAYERS + 1, int(np.ceil(round(max_height_mm / layer_height, 12))))
 
     # Painted columns reserve space for the optical recipe above their backing.
     # A backing-only column has no recipe to subtract from its physical height.
-    requested_layers = np.ceil(np.maximum(layer_height, pixel_heights) / layer_height).astype(int)
+    requested_layers = np.ceil(np.round(np.maximum(layer_height, pixel_heights) / layer_height, 12)).astype(int)
     optical_start_z = np.clip(requested_layers, OPTICAL_LAYERS, max_z_layers) - OPTICAL_LAYERS
     backing_z_max_map = np.where(footprint, optical_start_z - 1, -1)
     if backing_mask is not None:
@@ -706,14 +743,16 @@ def _build_cloisonne_voxel_matrix(
     backing_color_id: int = 0,
     *,
     backing_mask: np.ndarray | None = None,
+    compact_backing: bool = False,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ) -> tuple[np.ndarray, dict]:
     """Build voxel matrix for cloisonne mode.
     构建掐丝珐琅模式的体素矩阵。
 
     Layer structure (bottom -> top, Z ascending):
         Z = 0 ... spacer_layers-1   : Base / backing  (backing_color_id)
-        Z = spacer_layers ... +4    : Colour layers   (material_matrix, flipped for face-up)
-        Z = spacer_layers+5 ... +N  : Wire layers     (-3 marker, separate object)
+        The selected recipe stack follows, flipped for face-up.
+        The raised wire spans the remaining layers (-3 marker, separate object).
 
     Cloisonne is always single-sided (face-up).
     Wire uses special marker -3 and is generated as a standalone mesh object.
@@ -726,6 +765,7 @@ def _build_cloisonne_voxel_matrix(
         wire_height_mm (float): extra wire protrusion above colour surface in mm.
         backing_color_id (int): material slot ID for the backing (default 0 = white).
         backing_mask (np.ndarray | None): Optional footprint of the backing layers.
+        compact_backing (bool): Store the uniform backing and wire as single slabs.
 
     Returns:
         tuple: (full_matrix, backing_metadata)
@@ -734,29 +774,32 @@ def _build_cloisonne_voxel_matrix(
     """
     target_h, target_w = material_matrix.shape[:2]
     footprint = _resolve_backing_mask(backing_mask, mask_solid)
-    OPTICAL = PrinterConfig.COLOR_LAYERS  # 5
+    optical_layers = int(material_matrix.shape[2])
 
-    spacer_layers = max(1, int(round(spacer_thick / PrinterConfig.LAYER_HEIGHT)))
-    wire_layers = max(1, int(round(wire_height_mm / PrinterConfig.LAYER_HEIGHT)))
+    spacer_layers = max(1, int(round(spacer_thick / layer_height_mm)))
+    wire_layers = max(1, int(round(wire_height_mm / layer_height_mm)))
 
-    total_z = spacer_layers + OPTICAL + wire_layers
-    full_matrix = np.full((total_z, target_h, target_w), -1, dtype=int)
+    stored_spacer = 1 if compact_backing else spacer_layers
+    stored_wire = 1 if compact_backing else wire_layers
+    total_z = stored_spacer + optical_layers + stored_wire
+    label_dtype = _compact_label_dtype(material_matrix, backing_color_id) if compact_backing else int
+    full_matrix = np.full((total_z, target_h, target_w), -1, dtype=label_dtype)
 
     # --- Base / backing ---
     spacer_slice = np.where(footprint, backing_color_id, -1).astype(int)
-    full_matrix[:spacer_layers] = spacer_slice[np.newaxis, :, :]
+    full_matrix[:stored_spacer] = spacer_slice[np.newaxis, :, :]
 
     # --- Colour layers (face-up: reverse material order) ---
-    colour_start = spacer_layers
-    for i in range(OPTICAL):
-        layer = material_matrix[:, :, OPTICAL - 1 - i]
+    colour_start = stored_spacer
+    for i in range(optical_layers):
+        layer = material_matrix[:, :, optical_layers - 1 - i]
         z = colour_start + i
         full_matrix[z] = np.where(mask_solid, layer, -1)
 
     # --- Wire layers (only where mask_wireframe AND mask_solid) ---
     wire_mask_2d = mask_wireframe & mask_solid
     wire_slice = np.where(wire_mask_2d, -3, -1).astype(int)
-    wire_start = colour_start + OPTICAL
+    wire_start = colour_start + optical_layers
     full_matrix[wire_start:] = wire_slice[np.newaxis, :, :]
 
     backing_z_range = (0, spacer_layers - 1)
@@ -773,10 +816,13 @@ def _build_cloisonne_voxel_matrix(
         "is_cloisonne": True,
         "wire_layers": wire_layers,
     }
+    if compact_backing:
+        widths = [spacer_layers] + [1] * optical_layers + [wire_layers]
+        backing_metadata["voxel_z_edges"] = np.concatenate(([0], np.cumsum(widths, dtype=np.int64)))
 
     _log.debug(
         f"Voxel matrix: {full_matrix.shape} "
-        f"(base={spacer_layers}, colour={OPTICAL}, wire={wire_layers})"
+        f"(base={spacer_layers}, colour={optical_layers}, wire={wire_layers})"
     )
     return full_matrix, backing_metadata
 
@@ -818,6 +864,8 @@ def run(ctx: dict) -> dict:
     material_matrix = ctx["material_matrix"]
     mask_solid = ctx["mask_solid"]
     spacer_thick = ctx["spacer_thick"]
+    layer_height_mm = resolve_layer_height_mm(ctx)
+    ctx["layer_height_mm"] = layer_height_mm
     structure_mode = ctx.get("structure_mode", "单面")
     backing_color_id = ctx.get("backing_color_id", 0)
     color_mode = ctx.get("color_mode", "4-Color")
@@ -836,7 +884,9 @@ def run(ctx: dict) -> dict:
     lut_metadata = ctx.get("lut_metadata")
     effective_backing_color_id = _resolve_generation_backing_color_id(backing_color_id, lut_metadata)
     if enable_fridge_magnet and fridge_magnets:
-        min_fridge_spacer_thick = _resolve_min_fridge_spacer_thick(fridge_magnets)
+        min_fridge_spacer_thick = _resolve_min_fridge_spacer_thick(
+            fridge_magnets, layer_height_mm=layer_height_mm,
+        )
         if spacer_thick + 1e-9 < min_fridge_spacer_thick:
             _log.debug(
                 "Raising spacer_thick from %.3fmm to %.3fmm so fridge cavity fits after layer quantization",
@@ -858,7 +908,8 @@ def run(ctx: dict) -> dict:
             full_matrix, backing_metadata = _build_voxel_matrix_faceup(
                 material_matrix, mask_solid, spacer_thick, effective_backing_color_id,
                 backing_mask=ctx.get("backing_mask"),
-                compact_backing=not enable_fridge_magnet,
+                compact_backing=True,
+                layer_height_mm=layer_height_mm,
             )
 
         # ========== Cloisonne Mode ==========
@@ -894,6 +945,8 @@ def run(ctx: dict) -> dict:
                 wire_height_mm,
                 effective_backing_color_id,
                 backing_mask=ctx.get("backing_mask"),
+                compact_backing=enable_fridge_magnet,
+                layer_height_mm=layer_height_mm,
             )
 
         # ========== 2.5D Relief Mode ==========
@@ -943,6 +996,7 @@ def run(ctx: dict) -> dict:
                     height_matrix=heightmap_height_matrix,
                     global_max_height=relief_global_max_height,
                     height_identity_rgb=height_identity_rgb,
+                    layer_height_mm=layer_height_mm,
                 )
             else:
                 # Original flat voxel matrix
@@ -953,7 +1007,8 @@ def run(ctx: dict) -> dict:
                     structure_mode,
                     effective_backing_color_id,
                     backing_mask=ctx.get("backing_mask"),
-                    compact_backing=not enable_fridge_magnet,
+                    compact_backing=True,
+                    layer_height_mm=layer_height_mm,
                 )
 
         if enable_fridge_magnet:
@@ -963,7 +1018,10 @@ def run(ctx: dict) -> dict:
                 pixel_scale,
                 backing_metadata,
                 fridge_magnets,
+                layer_height_mm=layer_height_mm,
             )
+            if fridge_magnets:
+                full_matrix = _coalesce_carved_planes(full_matrix, backing_metadata)
 
         z_edges = backing_metadata.get("voxel_z_edges")
         total_layers = int(z_edges[-1]) if z_edges is not None else full_matrix.shape[0]

@@ -7,12 +7,16 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { StrictMode, createElement } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useVectorizerStore } from "../stores/vectorizerStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import VectorizerPanel, { buildFileUrl } from "../components/VectorizerPanel";
+import { I18nProvider } from "../i18n/context";
 import { translations } from "../i18n/translations";
 import { vectorizeImage } from "../api/vectorizer";
+
+// Exercise the real language provider in the picker/drop regressions.
+vi.unmock("../i18n/context");
 
 const {
   mockedApiClient,
@@ -268,6 +272,43 @@ describe("VectorizerPanel send-to-converter", () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    { language: "zh" as const, method: "picker", name: "drawing.SVG", type: "", guidance: /直接.*图像转换|图像转换.*直接/ },
+    { language: "en" as const, method: "drop", name: "renamed.png", type: "image/svg+xml; charset=utf-8", guidance: /upload.*directly.*Converter/i },
+  ])("rejects SVG via $method in $language, then accepts a raster", ({ language, method, name, type, guidance }) => {
+    useSettingsStore.setState({ language });
+    const { container } = render(createElement(I18nProvider, { children: createElement(VectorizerPanel) }));
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const svg = new File(["<svg/>"], name, { type });
+    if (method === "picker") {
+      fireEvent.change(input, { target: { files: [svg] } });
+    } else {
+      fireEvent.drop(getPanelButtonByKey("upload_drag_hint"), { dataTransfer: { files: [svg] } });
+    }
+    expect(screen.getByRole("alert")).toHaveTextContent(guidance);
+    expect(getPanelButtonByKey("vec.submit")).toBeDisabled();
+    expect(useVectorizerStore.getState().imageFile).toBeNull();
+    expect(vectorizeImage).not.toHaveBeenCalled();
+
+    const png = new File(["raster"], "drawing.png", { type: "image/png" });
+    fireEvent.change(input, { target: { files: [png] } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(useVectorizerStore.getState().imageFile).toBe(png);
+    expect(getPanelButtonByKey("vec.submit")).toBeEnabled();
+  });
+
+  it("keeps an SVG restored from an older project out of the vectorizer worker", () => {
+    useSettingsStore.setState({ language: "en" });
+    useVectorizerStore.setState({
+      imageFile: new File(["<svg/>"], "old.svg"),
+      imagePreviewUrl: "blob:restored",
+    });
+    render(createElement(I18nProvider, { children: createElement(VectorizerPanel) }));
+    fireEvent.click(getPanelButtonByKey("vec.submit"));
+    expect(screen.getByRole("alert")).toHaveTextContent(/upload.*directly.*Converter/i);
+    expect(vectorizeImage).not.toHaveBeenCalled();
+  });
+
   it("uses a full-width scroll area with a wide split content layout", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 2400 });
     Object.defineProperty(window, "innerHeight", { configurable: true, value: 1200 });
@@ -290,9 +331,10 @@ describe("VectorizerPanel send-to-converter", () => {
     );
   });
 
-  it("fetches svg with normalized url and forwards it to converter tab", async () => {
+  it("shares the pending SVG transfer between export and sending the file to the converter", async () => {
     const svgBlob = new Blob(["<svg/>"], { type: "image/svg+xml" });
-    downloadResourceBlobMock.mockResolvedValueOnce(svgBlob);
+    let finishDownload!: (blob: Blob) => void;
+    downloadResourceBlobMock.mockReturnValueOnce(new Promise<Blob>((resolve) => { finishDownload = resolve; }));
 
     useVectorizerStore.setState({
       imagePreviewUrl: "blob:original-preview",
@@ -308,26 +350,25 @@ describe("VectorizerPanel send-to-converter", () => {
       },
     });
 
-    render(createElement(VectorizerPanel));
-
-    fireEvent.click(getPanelButtonByKey("vec.send_to_converter"));
-
-    await waitFor(() => {
-      expect(downloadResourceBlobMock).toHaveBeenCalledWith(
-        "/api/files/vectorized.svg",
-      );
-    });
-
-    await waitFor(() => {
+    const save = vi.fn().mockResolvedValue({ status: "saved" });
+    vi.stubGlobal("electronAPI", { supportsGeneratedSvgSave: true, saveGeneratedFile: save });
+    try {
+      render(createElement(VectorizerPanel));
+      fireEvent.click(getPanelButtonByKey("vec.send_to_converter"));
+      fireEvent.click(getPanelButtonByKey("vec.download_svg"));
+      expect(downloadResourceBlobMock.mock.calls).toEqual([["/api/files/vectorized.svg"]]);
+      await act(async () => { finishDownload(svgBlob); });
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
       expect(loadVectorizedSvgIntoConverterSpy).toHaveBeenCalledTimes(1);
-    });
-
-    const fileArg = loadVectorizedSvgIntoConverterSpy.mock.calls[0]?.[0];
-    expect(fileArg).toBeInstanceOf(File);
-    expect(fileArg.name).toBe("vectorized.svg");
-    expect(fileArg.type).toBe("image/svg+xml");
-
-    expect(setWidgetActiveTabSpy).toHaveBeenCalledWith("converter");
+      const fileArg = loadVectorizedSvgIntoConverterSpy.mock.calls[0][0];
+      expect(fileArg).toBeInstanceOf(File);
+      expect(fileArg.name).toBe("vectorized.svg");
+      expect(fileArg.type).toBe("image/svg+xml");
+      expect(await fileArg.text()).toBe("<svg/>");
+      expect(setWidgetActiveTabSpy).toHaveBeenCalledWith("converter");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("shows a readable error when sending an expired svg to the converter fails", async () => {
@@ -392,7 +433,7 @@ describe("VectorizerPanel send-to-converter", () => {
     expect(loadVectorizedSvgIntoConverterSpy).not.toHaveBeenCalled();
   });
 
-  it("downloads svg after validating the resource fetch succeeds", async () => {
+  it.each(["saved", "canceled", "error"])("sends the fetched SVG to one native save dialog (%s)", async (status) => {
     const svgBlob = new Blob(["<svg/>"], { type: "image/svg+xml" });
     downloadResourceBlobMock.mockResolvedValueOnce(svgBlob);
 
@@ -410,66 +451,29 @@ describe("VectorizerPanel send-to-converter", () => {
       },
     });
 
-    render(createElement(VectorizerPanel));
-
-    const originalCreateElement = document.createElement.bind(document);
-    const originalCreateObjectURL = URL.createObjectURL;
-    const originalRevokeObjectURL = URL.revokeObjectURL;
-    const anchorMock = {
-      href: "",
-      download: "",
-      click: vi.fn(),
-      remove: vi.fn(),
-      style: {},
-    } as unknown as HTMLAnchorElement;
-    const appendChildSpy = vi
-      .spyOn(document.body, "appendChild")
-      .mockImplementation((node: Node) => node);
-    const createObjectURLSpy = vi.fn().mockReturnValue("blob:download-svg");
-    const revokeObjectURLSpy = vi.fn();
-    Object.defineProperty(URL, "createObjectURL", {
-      configurable: true,
-      value: createObjectURLSpy,
-    });
-    Object.defineProperty(URL, "revokeObjectURL", {
-      configurable: true,
-      value: revokeObjectURLSpy,
-    });
-
-    const createElementSpy = vi
-      .spyOn(document, "createElement")
-      .mockImplementation((tagName: string, options?: ElementCreationOptions) => {
-        if (tagName.toLowerCase() === "a") {
-          return anchorMock;
-        }
-        return originalCreateElement(tagName, options);
-      });
-
+    const save = vi.fn().mockResolvedValue({ status, code: "write-failed" });
+    vi.stubGlobal("electronAPI", { supportsGeneratedSvgSave: true, saveGeneratedFile: save });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     try {
-      fireEvent.click(getPanelButtonByKey("vec.download_svg"));
-      await waitFor(() => {
-        expect(downloadResourceBlobMock).toHaveBeenCalledWith(
-          "/api/files/vectorized.svg",
-        );
-      });
+      render(createElement(I18nProvider, { children: createElement(VectorizerPanel) }));
+      const button = getPanelButtonByKey("vec.download_svg");
+      fireEvent.click(button);
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(downloadResourceBlobMock.mock.calls).toEqual([["/api/files/vectorized.svg"]]);
+      expect(save).toHaveBeenCalledOnce();
+      const payload = save.mock.calls[0][0];
+      expect(payload).toMatchObject({ purpose: "svg", filename: "vectorized.svg" });
+      expect(new TextDecoder().decode(payload.bytes)).toBe("<svg/>");
+      expect(click).not.toHaveBeenCalled();
+      if (status === "error") {
+        expect(screen.getByRole("alert")).toHaveTextContent(/保存失败|Save failed/i);
+      } else {
+        expect(screen.queryByRole("alert")).toBeNull();
+      }
     } finally {
-      createElementSpy.mockRestore();
-      appendChildSpy.mockRestore();
-      Object.defineProperty(URL, "createObjectURL", {
-        configurable: true,
-        value: originalCreateObjectURL,
-      });
-      Object.defineProperty(URL, "revokeObjectURL", {
-        configurable: true,
-        value: originalRevokeObjectURL,
-      });
+      vi.unstubAllGlobals();
+      click.mockRestore();
     }
-
-    expect(createObjectURLSpy).toHaveBeenCalledWith(svgBlob);
-    expect(anchorMock.href).toBe("blob:download-svg");
-    expect(anchorMock.download).toBe("vectorized.svg");
-    expect(anchorMock.click).toHaveBeenCalledTimes(1);
-    expect(revokeObjectURLSpy).toHaveBeenCalledWith("blob:download-svg");
   });
 
   it("shows a readable error instead of downloading an expired svg response", async () => {

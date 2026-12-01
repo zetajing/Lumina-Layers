@@ -122,12 +122,29 @@ export type ConvertPreviewRequest = ConvertSourceSelection & {
   surface_model_transform_json?: string;
 };
 
-export interface VectorPreviewRendererResponse {
+export interface KeychainAnchorRequest {
   session_id: string;
-  status: "pending";
+  width: number;
+  length: number;
+  hole: number;
+  angle: number;
+  preset: string;
+}
+
+export type VectorPreviewRenderer = "vector_analytic" | "segmented";
+
+export interface GlbRendererOutcome {
+  requested_renderer: VectorPreviewRenderer | null;
+  renderer: VectorPreviewRenderer | null;
+  fallback_reason: string | null;
+}
+
+export interface VectorPreviewRendererResponse extends GlbRendererOutcome {
+  session_id: string;
+  status: "pending" | "ready" | "error";
   job_token: string;
-  glb_url: null;
-  renderer: "vector_analytic" | "segmented";
+  glb_url: string | null;
+  error: string | null;
 }
 
 export interface CoatingMaterialReference {
@@ -1396,6 +1413,14 @@ export interface MaterialSolverCacheStatusResponse {
   layer_count: number;
   layer_height_mm: number;
   substrate: string;
+  build_policy?: {
+    supported: boolean;
+    max_layers: number;
+    max_combinations: number;
+    total_combinations: number;
+    estimated_peak_bytes: number;
+    max_build_bytes: number;
+  };
   entry?: MaterialSolverCacheEntry | null;
 }
 

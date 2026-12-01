@@ -11,6 +11,7 @@ S11 — GLB 3D 预览导出。
 - generate_empty_bed_glb: 空热床 GLB
 """
 
+from core.task_cancellation import check_task_cancelled
 from api.structured_logging import get_logger
 from functools import lru_cache
 import os
@@ -23,6 +24,7 @@ import trimesh
 from trimesh.visual.material import PBRMaterial
 
 from config import PrinterConfig, OUTPUT_DIR, BedManager
+from core.print_layers import resolve_layer_height_mm
 from core.naming import generate_preview_filename
 
 _log = get_logger(__name__)
@@ -1201,16 +1203,6 @@ def _resize_material_matrix_nearest(
     return np.stack(layers, axis=2).astype(material_matrix.dtype, copy=False)
 
 
-def _resolve_material_layer_height_mm(cache: dict) -> float:
-    try:
-        value = float(cache.get("layer_height_mm"))
-    except (TypeError, ValueError):
-        value = 0.0
-    if np.isfinite(value) and value > 0:
-        return value
-    return float(PrinterConfig.LAYER_HEIGHT)
-
-
 def _add_material_matrix_color_meshes(
     *,
     scene: trimesh.Scene,
@@ -1230,7 +1222,7 @@ def _add_material_matrix_color_meshes(
     """
 
     layer_count = int(material_matrix.shape[2])
-    layer_height_mm = _resolve_material_layer_height_mm(cache)
+    layer_height_mm = resolve_layer_height_mm(cache)
     scale_transform = np.eye(4)
     scale_transform[0, 0] = pixel_scale
     scale_transform[1, 1] = pixel_scale
@@ -1238,6 +1230,7 @@ def _add_material_matrix_color_meshes(
 
     added = 0
     for layer_idx in range(1, layer_count):
+        check_task_cancelled()
         layer = material_matrix[:, :, layer_idx]
         valid_ids = np.unique(layer[np.logical_and(mask_solid, layer >= 0)])
         z_offset_mm = float(layer_count - layer_idx - 1) * layer_height_mm
@@ -1245,6 +1238,7 @@ def _add_material_matrix_color_meshes(
         material_segments: list[dict[str, int | str]] = []
         vertex_cursor = 0
         for raw_material_id in valid_ids:
+            check_task_cancelled()
             material_id = int(raw_material_id)
             color_match = np.logical_and(mask_solid, layer == material_id)
             if not np.any(color_match):
@@ -1307,6 +1301,8 @@ def _build_backing_plate_mesh(
     height: int,
     pixel_scale: float,
     rgba: np.ndarray,
+    *,
+    layer_height_mm: float = PrinterConfig.LAYER_HEIGHT,
 ) -> Optional[trimesh.Trimesh]:
     """用 RLE/Shapely 像素轮廓拉伸构建底板，替代逐像素体素方案。
     顶点数从 ~3M 降至 <5k，节省约 2.5s。
@@ -1324,7 +1320,7 @@ def _build_backing_plate_mesh(
     scale_transform = np.eye(4)
     scale_transform[0, 0] = pixel_scale
     scale_transform[1, 1] = pixel_scale
-    scale_transform[2, 2] = PrinterConfig.LAYER_HEIGHT
+    scale_transform[2, 2] = layer_height_mm
     mesh.apply_transform(scale_transform)
     return mesh
 
@@ -1472,6 +1468,7 @@ def generate_segmented_glb(
         ``cache`` 本身属于单个会话，因此该写入不会跨会话，但调用方
         不能把入参当作只读。
     """
+    check_task_cancelled()
     if cache is None:
         return None
 
@@ -1522,6 +1519,7 @@ def generate_segmented_glb(
         _glb_t0 = time.perf_counter()
 
         # 1. Downsample large images
+        check_task_cancelled()
         _t = time.perf_counter()
         height, width = matched_rgb.shape[:2]
         total_pixels = width * height
@@ -1562,6 +1560,7 @@ def generate_segmented_glb(
         _t_downsample = time.perf_counter() - _t
 
         # 2. Extract unique colors and pixel counts (solid pixels only)
+        check_task_cancelled()
         _t = time.perf_counter()
         flat_mask = mask_solid.reshape(-1)
         solid_idx = np.flatnonzero(flat_mask)
@@ -1591,6 +1590,7 @@ def generate_segmented_glb(
         _t_unique = time.perf_counter() - _t
 
         # 3. Merge low-frequency colors if exceeding max_meshes
+        check_task_cancelled()
         _t = time.perf_counter()
         if n_unique > max_meshes:
             _log.debug(
@@ -1636,6 +1636,7 @@ def generate_segmented_glb(
         # 4. Build colour geometry + extract 2D contours (single pass).
         # Material archives concatenate the colour parts into one appearance
         # node after this loop, so unique colours do not multiply draw calls.
+        check_task_cancelled()
         _t = time.perf_counter()
         scene = trimesh.Scene()
         contours_data: dict[str, list[list[list[float]]]] = {}
@@ -1645,7 +1646,8 @@ def generate_segmented_glb(
         scale_transform = np.eye(4)
         scale_transform[0, 0] = pixel_scale
         scale_transform[1, 1] = pixel_scale
-        scale_transform[2, 2] = PrinterConfig.LAYER_HEIGHT
+        layer_height_mm = resolve_layer_height_mm(cache)
+        scale_transform[2, 2] = layer_height_mm
 
         flat_total = width * height
         color_match_flat = np.zeros(flat_total, dtype=bool)
@@ -1659,7 +1661,7 @@ def generate_segmented_glb(
         height_identity_codes_flat = _rgb_codes(height_identity_rgb).reshape(-1)
         if material_matrix is not None:
             material_layer_count = int(material_matrix.shape[2])
-            material_layer_height_mm = _resolve_material_layer_height_mm(cache)
+            material_layer_height_mm = layer_height_mm
             material_scale_transform = np.eye(4)
             material_scale_transform[0, 0] = pixel_scale
             material_scale_transform[1, 1] = pixel_scale
@@ -1668,6 +1670,7 @@ def generate_segmented_glb(
         requested_kernel = _resolve_kernel_choice()
         use_material_color = requested_kernel in {"rasterio_manifold3d", "auto"}
         for code_idx, code in enumerate(unique_codes):
+            check_task_cancelled()
             r = int((code >> 16) & 0xFF)
             g = int((code >> 8) & 0xFF)
             b = int(code & 0xFF)
@@ -1694,6 +1697,7 @@ def generate_segmented_glb(
                 )
                 identity_codes_for_color = height_identity_codes_flat[idxs]
                 for raw_height_code in np.unique(identity_codes_for_color):
+                    check_task_cancelled()
                     height_code = int(raw_height_code)
                     height_idxs = idxs[
                         identity_codes_for_color == raw_height_code
@@ -1795,6 +1799,7 @@ def generate_segmented_glb(
             return None
 
         # 4.5 Build backing plate mesh (contour extrusion)
+        check_task_cancelled()
         _t = time.perf_counter()
         backing_source_mask = backing_mask if backing_mask is not None else mask_solid
         backing_mesh = _build_backing_plate_mesh(
@@ -1802,6 +1807,7 @@ def generate_segmented_glb(
             height=height,
             pixel_scale=pixel_scale,
             rgba=np.array([245, 245, 245, 255], dtype=np.uint8),
+            layer_height_mm=layer_height_mm,
         )
         if backing_mesh is not None:
             scene.add_geometry(backing_mesh, node_name="backing_plate")
@@ -1811,6 +1817,7 @@ def generate_segmented_glb(
         if outline_mesh is not None:
             scene.add_geometry(outline_mesh, node_name="Outline", geom_name="Outline")
 
+        check_task_cancelled()
         _t = time.perf_counter()
         canvas_bounds_mesh = _build_preview_canvas_bounds_mesh(
             width=width,
@@ -1822,17 +1829,20 @@ def generate_segmented_glb(
                 canvas_bounds_mesh,
                 node_name=PREVIEW_CANVAS_BOUNDS_NODE_NAME,
             )
+
         _t_canvas_bounds = time.perf_counter() - _t
 
         cache["color_contours"] = contours_data
         _log.debug(f"Extracted contours for {len(contours_data)} colors")
 
         # 6. Export GLB
+        check_task_cancelled()
         _t = time.perf_counter()
         glb_path = output_path
         export_kwargs = {}
         if _resolve_kernel_choice() in {"rasterio_manifold3d", "auto"}:
             export_kwargs["buffer_postprocessor"] = _sort_triangle_index_buffers_for_gzip
+        check_task_cancelled()
         scene.export(glb_path, file_type="glb", **export_kwargs)
         _t_export = time.perf_counter() - _t
 
@@ -1930,7 +1940,7 @@ def generate_realtime_glb(cache: dict, output_path: str) -> Optional[str]:
         transform = np.eye(4)
         transform[0, 0] = pixel_scale
         transform[1, 1] = pixel_scale
-        transform[2, 2] = PrinterConfig.LAYER_HEIGHT
+        transform[2, 2] = resolve_layer_height_mm(cache)
         preview_mesh.apply_transform(transform)
 
         glb_path = output_path
@@ -2003,6 +2013,7 @@ def run(ctx: dict) -> dict:
         "target_w": width,
         "target_h": height,
         "target_width_mm": target_width_mm,
+        "layer_height_mm": resolve_layer_height_mm(ctx),
     }
     if bool(ctx.get("high_precision_3d_preview", False)):
         try:

@@ -175,6 +175,16 @@ async def vectorize_image(
         ) from e
     params_clean = validated.model_dump()
 
+    content_type = (image.content_type or "").partition(";")[0].strip().lower()
+    if (image.filename or "").lower().endswith(".svg") or content_type == "image/svg+xml":
+        raise HTTPException(status_code=422, detail={
+            "code": "vectorizer_svg_input",
+            "message": (
+                "SVG 已经是矢量图，请在「图像转换」中直接上传。 / "
+                "SVG is already a vector format. Upload this file directly in Converter."
+            ),
+        })
+
     image_path: str | None = None
     svg_path: str | None = None
     svg_registered = False
@@ -182,7 +192,9 @@ async def vectorize_image(
         image_path = await ensure_png_tempfile(image)
 
         try:
-            result = await pool.submit(worker_vectorize, image_path, params_clean)
+            result = await pool.submit(
+                worker_vectorize, image_path, params_clean, macos_runtime="neroued_vectorizer",
+            )
         except _VECTORIZER_BOUNDARY_ERRORS as e:
             _log_vectorize_failure("worker", e)
             raise HTTPException(

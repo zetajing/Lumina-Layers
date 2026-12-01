@@ -18,6 +18,26 @@ async function server(t, handler, port = 0) {
 }
 const health = id => JSON.stringify({ status: "ok", service: "lumina-studio", desktop_instance_id: id });
 
+test("a fixed desktop proxy still handles remote hosts and keeps existing exceptions", () => {
+  const switches = new Map([
+    ["proxy-server", "https://proxy.example:8443"],
+    ["proxy-bypass-list", "keep.example;<-loopback>"],
+  ]);
+  const commandLine = {
+    getSwitchValue: name => switches.get(name) || "",
+    appendSwitch: (name, value) => switches.set(name, value),
+  };
+  helper().bypassDesktopLoopback(commandLine);
+  assert.deepEqual(Object.fromEntries(switches), {
+    "proxy-server": "https://proxy.example:8443",
+    "proxy-bypass-list": "keep.example;<-loopback>;127.0.0.1;localhost;[::1]",
+  });
+  switches.clear();
+  switches.set("proxy-pac-url", "https://proxy.example/network.pac");
+  helper().bypassDesktopLoopback(commandLine);
+  assert.deepEqual(Object.fromEntries(switches), { "proxy-pac-url": "https://proxy.example/network.pac" });
+});
+
 test("busy C-Lodop port is skipped without stopping its owner; new backend identity validates", async t => {
   const foreign = await server(t, (_req, res) => res.end("<html>C-Lodop</html>"));
   const endpoint = await helper().selectBackendEndpoint({ preferredPort: foreign.address().port });
@@ -153,4 +173,41 @@ test("valid JSON with charset and split chunks is accepted", async t => {
     res.write(health("owned").slice(0, 12)); res.end(health("owned").slice(12));
   });
   assert.equal(await probe(`http://127.0.0.1:${instance.address().port}/api/health`, "owned"), true);
+});
+
+test("reads the Registry configuration from the selected loopback backend", async t => {
+  const registry = "http://localhost:8018/materials/api/material-registry/v1";
+  const requests = [];
+  const instance = await server(t, (req, res) => {
+    requests.push([req.method, req.url, req.headers["x-lumina-contribution"]]);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify({ server: registry }));
+  });
+  assert.equal(await helper().readCommunityServerConfiguration(instance.address().port), registry);
+  assert.deepEqual(requests, [["GET", "/api/contributions/connection/server", "1"]]);
+});
+
+test("rejects a Registry configuration redirect without following it", async t => {
+  const paths = [];
+  const instance = await server(t, (req, res) => {
+    paths.push(req.url);
+    if (req.url === "/redirected") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ server: "https://example.com/api/material-registry/v1" }));
+      return;
+    }
+    res.writeHead(302, { Location: "/redirected" });
+    res.end();
+  });
+  await assert.rejects(helper().readCommunityServerConfiguration(instance.address().port), /configuration unavailable/);
+  assert.deepEqual(paths, ["/api/contributions/connection/server"]);
+});
+
+test("rejects a Registry configuration response over the size limit without Content-Length", async t => {
+  const instance = await server(t, (_req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.write(" ".repeat(16 * 1024));
+    res.end(JSON.stringify({ server: "https://example.com/api/material-registry/v1" }));
+  });
+  await assert.rejects(helper().readCommunityServerConfiguration(instance.address().port), /configuration unavailable/);
 });

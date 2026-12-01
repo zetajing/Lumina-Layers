@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import anyio
 import numpy as np
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from starlette.requests import ClientDisconnect
 
 from config import MATERIALS_DIR, TEMP_DIR
 from api.colorchecker_artifacts import load_colorchecker_full_rgb, scale_corner_points
@@ -97,6 +98,8 @@ from core.material_cache import (
     ALLOWED_LAYER_HEIGHTS_MM as _CACHE_ALLOWED_LAYER_HEIGHTS,  # noqa: N811
     DEFAULT_GRID_RESOLUTION,
     build_material_solver_cache,
+    exhaustive_cache_build_policy,
+    validate_exhaustive_cache_build,
     cache_file_path,
     default_cache_directory,
     delete_cached_entry,
@@ -2120,6 +2123,7 @@ async def generate_material_swatch(
     )
     from api.file_bridge import pil_to_png_bytes
     from api.structured_logging import get_request_id
+    from core.errors import CoreValidationError
     from core.material_recipe_swatch import (
         MaterialRecipeSwatchItem,
         generate_material_recipe_swatch,
@@ -2147,18 +2151,21 @@ async def generate_material_swatch(
             )
         )
 
-    output_path, legend_img, status_msg = generate_material_recipe_swatch(
-        recipes=items,
-        block_size_mm=payload.block_size_mm,
-        gap_mm=payload.gap_mm,
-        cols=payload.cols,
-        structure_mode=payload.structure_mode,
-        printer_id=payload.printer_id,
-        slicer=payload.slicer,
-        nozzle_size=payload.nozzle_size,
-        device_profile_id=payload.device_profile_id,
-        build_plate_id=payload.build_plate_id,
-    )
+    try:
+        output_path, legend_img, status_msg = generate_material_recipe_swatch(
+            recipes=items,
+            block_size_mm=payload.block_size_mm,
+            gap_mm=payload.gap_mm,
+            cols=payload.cols,
+            structure_mode=payload.structure_mode,
+            printer_id=payload.printer_id,
+            slicer=payload.slicer,
+            nozzle_size=payload.nozzle_size,
+            device_profile_id=payload.device_profile_id,
+            build_plate_id=payload.build_plate_id,
+        )
+    except CoreValidationError as exc:
+        raise to_http_exception(exc, "Material recipe swatch export") from exc
 
     if not output_path:
         log.warning(
@@ -2462,6 +2469,7 @@ async def material_solver_cache_status(
             status="ok",
             message="No cache found for this combination",
             cached=False,
+            build_policy=exhaustive_cache_build_policy(len(dir_names), layer_count),
             palette_hash=palette_hash,
             layer_count=layer_count,
             layer_height_mm=layer_height_mm,
@@ -2480,6 +2488,7 @@ async def material_solver_cache_status(
         status="ok",
         message="Cache found",
         cached=True,
+        build_policy=exhaustive_cache_build_policy(len(dir_names), layer_count),
         palette_hash=palette_hash,
         layer_count=layer_count,
         layer_height_mm=layer_height_mm,
@@ -2499,66 +2508,56 @@ async def material_solver_cache_build(
     substrate: str = Form("white"),
     grid_resolution: int = Form(DEFAULT_GRID_RESOLUTION),
 ) -> MaterialSolverCacheBuildResponse:
-    """Build and persist a solver cache synchronously.
-    同步构建并持久化求解器缓存。
-
-    Build time is roughly ``M**N`` combinations times a few tens of FLOPs per
-    combo. For 10 materials × 10 layers this can take 30-180 seconds; callers
-    should treat the request as long-running and surface a progress indicator.
-    The build itself is executed on a worker thread to keep the event loop free.
-    """
+    """Build an admitted exhaustive cache; larger searches use candidate runtimes."""
     dir_names = _parse_material_directory_names(material_directory_names)
     _validate_cache_parameters(layer_count, layer_height_mm, substrate)
-    if layer_count > _SOLVER_MITM_MAX_LAYER_COUNT:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"穷举求解缓存最多支持 {_SOLVER_MITM_MAX_LAYER_COUNT} 层；更深的叠层请构建"
-                "候选运行时（/material-solver-runtime/build），它使用逐层 DP。"
-                f" / The exhaustive solver cache supports at most "
-                f"{_SOLVER_MITM_MAX_LAYER_COUNT} layers; build the candidate runtime "
-                "(/material-solver-runtime/build) for deeper stacks."
-            ),
-        )
+    try:
+        validate_exhaustive_cache_build(len(dir_names), layer_count)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     _validate_grid_resolution(grid_resolution)
     materials = _load_palette_or_raise(dir_names)
-    def _run_build():
-        return build_material_solver_cache(
-            materials,
-            layer_count,
-            layer_height_mm,
-            substrate,
-            grid_resolution=grid_resolution,
-        )
+    def _run_build() -> tuple[dict, Path]:
+        with _RUNTIME_BUILD_GLOBAL_SEMAPHORE:
+            cache = build_material_solver_cache(
+                materials, layer_count, layer_height_mm, substrate,
+                grid_resolution=grid_resolution,
+            )
+            try:
+                path = save_material_solver_cache(cache)
+            except OSError as exc:
+                log.error("Material solver cache save failed", extra={
+                    "event": "material_solver_cache_build_failed",
+                    "stage": "save", "error_type": type(exc).__name__,
+                    "error_message": str(exc), "material_count": len(dir_names),
+                    "layer_count": layer_count, "grid_resolution": grid_resolution,
+                })
+                raise HTTPException(status_code=500, detail=MATERIAL_SOLVER_CACHE_BUILD_FAILED_DETAIL) from exc
+            # Return metadata only. Release all recipe arrays before admitting
+            # another build, including while NPZ compression owns the buffers.
+            metadata = dict(cache.metadata)
+            del cache
+            return metadata, path
+
+    log.info("Material solver cache build started", extra={
+        "event": "material_solver_cache_build_started", "material_count": len(dir_names),
+        "layer_count": layer_count, "total_combinations": len(dir_names) ** layer_count,
+        "grid_resolution": grid_resolution,
+    })
 
     try:
-        cache = await anyio.to_thread.run_sync(_run_build)
+        metadata, npz_path = await anyio.to_thread.run_sync(_run_build)
     except (ValueError, TypeError, OSError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    except RuntimeError as exc:
+        log.warning("Material solver cache build rejected", extra={
+            "event": "material_solver_cache_build_failed",
+            "error_type": type(exc).__name__, "error_message": str(exc),
+            "material_count": len(dir_names), "layer_count": layer_count,
+            "total_combinations": len(dir_names) ** layer_count,
+        })
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (RuntimeError, MemoryError) as exc:
         log.error(
             "Material solver cache build failed",
-            extra={
-                "event": "material_solver_cache_build_failed",
-                "error_type": type(exc).__name__,
-                "error_message": str(exc),
-                "material_count": len(dir_names),
-                "layer_count": layer_count,
-                "layer_height_mm": layer_height_mm,
-                "substrate": substrate,
-                "grid_resolution": grid_resolution,
-            },
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=MATERIAL_SOLVER_CACHE_BUILD_FAILED_DETAIL,
-        ) from exc
-
-    try:
-        npz_path = await anyio.to_thread.run_sync(save_material_solver_cache, cache)
-    except OSError as exc:
-        log.error(
-            "Material solver cache save failed",
             extra={
                 "event": "material_solver_cache_build_failed",
                 "error_type": type(exc).__name__,
@@ -2580,7 +2579,7 @@ async def material_solver_cache_build(
     except OSError:
         file_size = 0
     entry = _cache_entry_from_metadata(
-        cache.metadata,
+        metadata,
         cache_file_size_bytes=file_size,
     )
     log.info(
@@ -2801,11 +2800,23 @@ async def material_solver_runtime_build(
                     True,
                 )
 
+    log.info("Material solver runtime build started", extra={
+        "event": "material_solver_runtime_build_started", "material_count": len(dir_names),
+        "layer_count": layer_count, "total_combinations": len(dir_names) ** layer_count,
+        "candidate_budget": candidate_budget,
+    })
+
     try:
         metadata_record, built = await anyio.to_thread.run_sync(_run_build_or_reuse)
     except (ValueError, TypeError, OSError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    except RuntimeError as exc:
+        log.warning("Material solver runtime build rejected", extra={
+            "event": "material_solver_runtime_build_failed",
+            "error_type": type(exc).__name__, "error_message": str(exc),
+            "material_count": len(dir_names), "layer_count": layer_count,
+            "total_combinations": len(dir_names) ** layer_count,
+        })
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (RuntimeError, MemoryError) as exc:
         log.error(
             "Material solver runtime build failed",
             extra={
@@ -3638,6 +3649,14 @@ def _dynamic_overview_response(
     )
 
 
+async def _wait_for_material_request_disconnect(request: Request) -> None:
+    # The route has already consumed the form. Wait for the ASGI disconnect
+    # instead of polling Request.is_disconnected(), which cancels the receive
+    # before the request middleware can forward the disconnect message.
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 async def _run_material_compute(
     work: Callable[..., Any],
     *args: Any,
@@ -3645,11 +3664,13 @@ async def _run_material_compute(
     failed_event: str,
     failed_detail: str,
     serialize_builds: bool = False,
+    queue_request: Request | None = None,
 ) -> Any:
     """Dispatch heavy work to the existing process pool; keep admission async.
 
-    Metadata-only reads use a thread. A disconnected caller cannot release
-    a build slot until its process worker actually finishes.
+    Metadata-only reads use a thread. Measurements may wait for an occupied
+    slot while the request stays connected. Once dispatched, a worker keeps
+    its slot until completion, even if the requester disconnects.
     """
     try:
         if not serialize_builds:
@@ -3658,15 +3679,30 @@ async def _run_material_compute(
         semaphore = _RUNTIME_BUILD_GLOBAL_SEMAPHORE
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _MATERIAL_COMPUTE_QUEUE_TIMEOUT_SECONDS
-        while not semaphore.acquire(blocking=False):
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise DynamicMaterialCandidateError(
-                    "material computation queue is busy; retry after the active build",
-                    layer_count=combo.layer_count,
-                    phase="material_compute_queue",
-                )
-            await asyncio.sleep(min(0.05, remaining))
+        disconnect: asyncio.Task[None] | None = None
+        try:
+            while True:
+                if disconnect is not None and disconnect.done():
+                    disconnect.result()
+                    raise ClientDisconnect
+                if semaphore.acquire(blocking=False):
+                    break
+                if queue_request is not None:
+                    if disconnect is None:
+                        disconnect = asyncio.create_task(_wait_for_material_request_disconnect(queue_request))
+                    await asyncio.wait((disconnect,), timeout=0.05)
+                    continue
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise DynamicMaterialCandidateError(
+                        "material computation queue is busy; retry after the active build",
+                        layer_count=combo.layer_count,
+                        phase="material_compute_queue",
+                    )
+                await asyncio.sleep(min(0.05, remaining))
+        finally:
+            if disconnect is not None:
+                disconnect.cancel()
 
         try:
             task = asyncio.create_task(get_worker_pool().submit(work, *args))
@@ -3683,6 +3719,8 @@ async def _run_material_compute(
 
         task.add_done_callback(complete)
         return await asyncio.shield(task)
+    except ClientDisconnect as exc:
+        raise HTTPException(status_code=499, detail="Request cancelled") from exc
     except Exception as exc:
         queue_busy = (
             isinstance(exc, DynamicMaterialCandidateError)
@@ -3709,6 +3747,7 @@ async def _run_material_compute(
     dependencies=[Depends(require_local_app_origin)],
 )
 async def material_gamut_coverage(
+    request: Request,
     material_directory_names: str = Form(...),
     layer_mode: str = Form("fixed"),
     layer_count: int | None = Form(None),
@@ -3741,6 +3780,7 @@ async def material_gamut_coverage(
         failed_event="material_gamut_coverage_failed",
         failed_detail=MATERIAL_GAMUT_FAILED_DETAIL,
         serialize_builds=True,
+        queue_request=request,
     )
     log.info(
         "Material gamut coverage measured",
@@ -3789,6 +3829,7 @@ async def material_gamut_coverage(
     dependencies=[Depends(require_local_app_origin)],
 )
 async def material_gamut_contributions(
+    request: Request,
     material_directory_names: str = Form(...),
     layer_mode: str = Form("fixed"),
     layer_count: int | None = Form(None),
@@ -3815,6 +3856,7 @@ async def material_gamut_contributions(
         failed_event="material_gamut_contributions_failed",
         failed_detail=MATERIAL_GAMUT_FAILED_DETAIL,
         serialize_builds=True,
+        queue_request=request,
     )
     log.info(
         "Material gamut contributions measured",

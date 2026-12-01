@@ -60,8 +60,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   resources_source_settings: { zh: "来源设置", en: "Source settings" },
   resources_source_check: { zh: "测试连接", en: "Test connection" },
   resources_source_check_failed: { zh: "连接失败，请重试或切换其他来源。", en: "Connection failed. Retry or switch sources." },
-  resources_source_default_hosted: { zh: "官方线路（默认）", en: "Official service (default)" },
+  resources_source_default: { zh: "默认线路", en: "Default source" },
+  resources_source_default_registry: { zh: "耗材服务器（默认）", en: "Registry server (default)" },
   resources_source_default_github: { zh: "GitHub（默认）", en: "GitHub (default)" },
+  resources_source_default_disabled: { zh: "停用云端目录（默认）", en: "Cloud catalog disabled (default)" },
   resources_source_custom: { zh: "自定义镜像", en: "Custom mirror" },
   resources_source_address: { zh: "镜像地址", en: "Mirror URL" },
   resources_source_example: { zh: "https://example.com/public/v1", en: "https://example.com/public/v1" },
@@ -78,6 +80,9 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   resources_source_unchecked: { zh: "待检测", en: "Not checked yet" },
   resources_source_checked_at: { zh: "上次同步", en: "Last synced" },
   resources_source_unconfigured: { zh: "未配置", en: "Not configured" },
+  resources_source_disabled_catalog: { zh: "云端目录未启用", en: "Cloud catalog disabled" },
+  resources_source_pending_apply: { zh: "已修改来源，点击「应用来源」后生效。", en: "Source changed — click Apply source to switch." },
+  resources_source_disabled_hint: { zh: "当前默认停用云端目录，可切换为 GitHub 目录或自定义镜像。", en: "Cloud catalog is disabled by default. Switch to GitHub catalog or a custom mirror." },
   community_account: { zh: "社区账号", en: "Community account" },
   community_disconnected: { zh: "未连接", en: "Not connected" },
   community_connected: { zh: "已连接社区账号", en: "Community account connected" },
@@ -100,6 +105,7 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   community_err_request_failed: { zh: "无法完成耗材服务器请求，请检查网络或代理设置后重试。", en: "The material server could not complete the request. Check your network or proxy and retry." },
   community_err_invalid_response: { zh: "社区服务器响应格式异常，请稍后重试。", en: "Invalid response from community server. Please retry." },
   community_err_connect_first: { zh: "请先连接社区账号。", en: "Connect your community account first." },
+  community_err_local_access: { zh: "请从本机地址（localhost 或 127.0.0.1）打开 Studio，刷新后重试。", en: "Open Studio at its local address (localhost or 127.0.0.1), reload, and try again." },
   community_err_wrong_account_form: { zh: "当前连接的不是原投稿账号，请切回原账号后重新打开。", en: "Switch back to the original submitting account and reopen the form." },
   community_err_not_owner: { zh: "该版本不属于当前连接的账号。", en: "This revision does not belong to the connected account." },
   community_err_snapshot_failed: { zh: "公开互动统计加载失败，请稍后重试。", en: "Could not load public activity stats. Please retry." },
@@ -154,6 +160,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   contribution_unavailable: { zh: "当前未配置投稿服务，本地资源仍可正常使用。", en: "Submission service not configured; local files work normally." },
   contribution_code: { zh: "授权连接码", en: "Verification code" },
   contribution_browser: { zh: "打开耗材库", en: "Open web library" },
+  contribution_browser_error: {
+    zh: "无法打开系统浏览器。请检查默认浏览器设置后重试。",
+    en: "Could not open the system browser. Check your default browser settings and try again.",
+  },
   contribution_approve_hint: { zh: "前往耗材库网页登录，核对下方连接码并确认授权。", en: "Sign in on the web library, verify the code below, and approve." },
   contribution_waiting: { zh: "等待网页确认，授权后将自动连接…", en: "Waiting for web approval…" },
   contribution_restart: { zh: "重新连接", en: "New code" },
@@ -201,10 +211,33 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   contribution_queue_reason_connection: { zh: "登录状态已过期，重新连接后即可继续上传。", en: "Session expired. Reconnect to resume upload." },
   contribution_queue_reason_upload: { zh: "上传中断，请点击重试。", en: "Upload interrupted. Please retry." },
   contribution_queue_reason_snapshot: { zh: "本地快照读取失败，请重新从详情页提交。", en: "Local snapshot unreadable. Please submit again." },
+  contribution_queue_reason_print_photo: { zh: "请补全梯度卡 / 校准板与真实打印成品实拍后再提交审核。", en: "Attach the required calibration card/board and finished print photos before submitting." },
+  contribution_print_photos: { zh: "实拍核验凭证（必填）", en: "Print verification photos (required)" },
+  contribution_print_photos_materials: { zh: "实拍核验凭证（必填，共 3–4 张）", en: "Print verification photos (required, 3–4 total)" },
+  contribution_print_photos_luts: { zh: "实拍核验凭证（必填，共 2–4 张）", en: "Print verification photos (required, 2–4 total)" },
+  contribution_print_photos_optional: { zh: "实拍核验凭证（可选替换，最多 4 张）", en: "Print verification photos (optional replacement, up to 4)" },
+  contribution_print_photos_hint: { zh: "上传梯度卡、校准板与真实打印成品实拍图，支持选择、拖拽或粘贴（JPG / PNG / WebP，自动去除 EXIF 定位隐私）。", en: "Upload real photos of your printed calibration card/board and finished print. Supports file picker, drag-drop, or paste (EXIF metadata stripped automatically)." },
+  contribution_print_photos_privacy_note: { zh: "支持点击对应卡片上传、拖拽图片到槽位或粘贴（JPG / PNG / WebP，单张压缩后 < 1 MB，自动去除 EXIF 定位与相机隐私）。", en: "Click a slot, drag onto a card, or paste (JPG / PNG / WebP; EXIF location & camera metadata stripped automatically)." },
+  contribution_print_slot_white_card: { zh: "白底梯度卡实拍", en: "White-backing gradient card" },
+  contribution_print_slot_white_card_hint: { zh: "均匀光源平拍白底梯度卡（必传 1 张）", en: "Flat photo of the gradient card on white backing (1 required)" },
+  contribution_print_slot_black_card: { zh: "黑底梯度卡实拍", en: "Black-backing gradient card" },
+  contribution_print_slot_black_card_hint: { zh: "同一光源平拍黑底梯度卡（必传 1 张）", en: "Flat photo of the gradient card on black backing (1 required)" },
+  contribution_print_slot_calibration_board: { zh: "校准色卡板实拍", en: "Calibration board photo" },
+  contribution_print_slot_calibration_board_hint: { zh: "单板上传 1 张；5 色 / 8 色双板请上传 A/B 共 2 张", en: "1 photo for single board, or 2 photos for dual A/B boards" },
+  contribution_print_slot_finished_print: { zh: "真实打印成品实拍", en: "Finished 3D print photo" },
+  contribution_print_slot_finished_print_hint: { zh: "至少 1 张使用该耗材或预设实际打印出的浮雕 / 样件实拍（1–2 张）", en: "At least 1 real photo of a finished print made with this filament or LUT (1–2 photos)" },
+  contribution_print_slot_upload: { zh: "上传实拍", en: "Upload photo" },
+  contribution_print_slot_replace: { zh: "更换照片", en: "Replace" },
+  contribution_print_slot_add_more: { zh: "再加 1 张", en: "Add 2nd" },
+  contribution_print_slot_ready: { zh: "已上传", en: "Ready" },
+  contribution_print_slot_required: { zh: "必传", en: "Required" },
+  contribution_print_photos_add: { zh: "上传实拍照片", en: "Add print photo" },
+  contribution_print_photos_remove: { zh: "移除照片", en: "Remove photo" },
   contribution_snapshot_failed: { zh: "已保存到本地，自动入队失败，可在详情页手动贡献。", en: "Saved locally, but auto-queue failed. Share manually from details." },
   contribution_status_queued: { zh: "等待上传", en: "Queued" },
   contribution_origin_choose: { zh: "请选择数据来源", en: "Select data source" },
   contribution_origin_original: { zh: "本人实测校准", en: "Calibrated by me" },
+  contribution_origin_update_original: { zh: "提交后会更新你的原投稿。", en: "This submission will update your original contribution." },
   contribution_origin_adapted: { zh: "基于他人数据调整", en: "Adapted from existing data" },
   contribution_origin_redistributed: { zh: "获授权代发 / 搬运", en: "Shared with permission" },
   contribution_origin_linked: { zh: "关联的原公开资源", en: "Linked source resource" },
@@ -286,6 +319,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   resources_polymaker_support: {
     zh: "Panchroma PLA 适配中，Polymaker 提供耗材与赞助支持。",
     en: "Panchroma PLA compatibility is in progress, with filament and sponsorship support from Polymaker.",
+  },
+  resources_polymaker_disclaimer: {
+    zh: "Logo 仅表示耗材适配及实际提供的支持，不代表 Polymaker 对 Lumina Studio 软件整体或打印效果的认证或保证。",
+    en: "The logo indicates filament compatibility and support only, and does not imply Polymaker certification or warranty for Lumina Studio or print results.",
   },
   resources_description: { zh: "备注说明", en: "Notes" },
   resources_lut_description: { zh: "备注说明", en: "Notes" },
@@ -620,9 +657,17 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "请详细描述发生了什么、你期望发生什么、复现步骤……",
     en: "What happened, what did you expect, and how can we reproduce it?",
   },
-  bug_report_modal_email_label: {
-    zh: "你的邮箱（可选，方便我们回复你）",
-    en: "Your email (optional, so we can follow up)",
+  bug_report_modal_needs_reply: {
+    zh: "需要人工回复 / 修复后通知我",
+    en: "Need a reply / notify me when fixed",
+  },
+  bug_report_modal_contact_label: {
+    zh: "联系方式（邮箱、QQ 或微信）",
+    en: "Contact (email, QQ, or WeChat)",
+  },
+  bug_report_modal_diagnostics_only: {
+    zh: "仅上报诊断信息，无需回复",
+    en: "Send diagnostics only, no reply needed",
   },
   bug_report_modal_screenshot_label: {
     zh: "截图（可选）",
@@ -728,6 +773,18 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "当前模型需要 {requiredSlots} 个耗材槽，但所选 3MF 模板只有 {availableSlots} 个。请换用至少 {requiredSlots} 槽的模板，或减少模型使用的耗材。",
     en: "This model needs {requiredSlots} material slots, but the selected 3MF template has {availableSlots}. Choose a template with at least {requiredSlots} slots or use fewer materials.",
   },
+  api_error_template_material_mapping: {
+    zh: "所选 3MF 模板的喷头分配不完整。请在 Bambu Studio 中为每种耗材指定喷头，或选择自动耗材分组，然后保存并重新导入模板。",
+    en: "The selected 3MF template has incomplete nozzle assignments. In Bambu Studio, assign every material to a nozzle or choose automatic material grouping, then save and import the template again.",
+  },
+  api_error_preview_cache_insufficient_storage: {
+    zh: "预览缓存所在磁盘空间不足。请在该磁盘释放空间后重试。",
+    en: "There is not enough disk space for the preview cache. Free up space on the drive that stores temporary files and try again.",
+  },
+  api_error_preview_cache_short_write: {
+    zh: "预览缓存未能写完。请检查临时目录所在磁盘的可用空间、配额及目录的写入权限，然后重试。",
+    en: "The preview cache could not be written in full. Check free space, disk quota, and write access to the temporary directory, then try again.",
+  },
   api_error_source_image_unreadable: {
     zh: "无法读取这张图片。请确认文件未损坏，并重新导出为 PNG、JPEG 或 WebP 后再上传。",
     en: "The image could not be read. Check that the file is not damaged, then re-export it as PNG, JPEG, or WebP and upload it again.",
@@ -771,6 +828,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   api_error_model_surface_boolean_failed: {
     zh: "模型覆面开槽计算失败。请提交问题反馈，并附上模型和图片。",
     en: "Model-surface pocket calculation failed. Submit a bug report with the model and artwork attached.",
+  },
+  api_error_model_surface_artwork_no_overlap: {
+    zh: "图案没有覆盖选中的模型表面。请把图案移到表面上，再预览一次。",
+    en: "The artwork does not cover the selected model surface. Move it onto the surface and preview again.",
   },
   api_error_http_429: {
     zh: "请求过于频繁，请稍后再试。",
@@ -1759,6 +1820,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   bug_report_validation_description_required: {
     zh: "请填写问题描述",
     en: "Please describe the problem",
+  },
+  bug_report_validation_contact: {
+    zh: "请填写有效的邮箱、QQ 或微信（3 至 320 个字符）。",
+    en: "Enter an email address, QQ number, or WeChat ID (3 to 320 characters).",
   },
   bug_report_validation_description_truncated: {
     zh: "问题描述已截断到 10000 个字符。",
@@ -3076,6 +3141,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "拼图模式开启时，挂件环会被禁用。",
     en: "Keychain Loop is disabled while puzzle mode is enabled.",
   },
+  large_format_loop_disabled_hint: {
+    zh: "大画幅分块模式下不支持挂件环。",
+    en: "Large-format tiling does not support keychain loops.",
+  },
 
   // ==================== TAB Navigation Titles ====================
   "tab.converter": {
@@ -4005,6 +4074,14 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   viewer_retry_scene: {
     zh: "重试 3D 预览",
     en: "Retry 3D preview",
+  },
+  viewer_vector_fallback_complexity: {
+    zh: "这张 SVG 超出了平滑预览的复杂度上限，当前显示像素分区预览。",
+    en: "This SVG exceeds the smooth preview limit. Showing a pixel-based preview.",
+  },
+  viewer_vector_fallback_geometry: {
+    zh: "这张图的轮廓暂时无法生成平滑预览，当前显示像素分区预览。",
+    en: "A smooth preview is unavailable for these outlines. Showing a pixel-based preview.",
   },
   viewer_lighting_fallback: {
     zh: "环境光照加载失败，已使用基础光照。",
@@ -5803,6 +5880,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "未构建缓存时，参数调整不会自动预览；仍可手动预览，但会使用临时候选求解器，耗时较长，结果可能与持久缓存不同。",
     en: "When no cache is available, parameter changes will not auto-preview. You can still preview manually with the temporary candidate solver; it may take longer and differ from a persisted-cache result.",
   },
+  basic_material_cache_combination_limit_hint: {
+    zh: "组合数超出穷举缓存预算。请使用下方的智能缓存（候选运行时），无需减少耗材或层数。",
+    en: "This combination exceeds the exhaustive cache budget. Use the smart cache (candidate runtime) below, keeping all your materials and layers.",
+  },
   basic_material_cache_layer_limit_hint: {
     zh: "穷举缓存最多支持 {max} 层。更多层数请使用下方的智能缓存。",
     en: "Exhaustive caches support up to {max} layers. For deeper stacks, use the smart cache below.",
@@ -6366,8 +6447,8 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "Large Format Mode",
   },
   basic_large_format_hint: {
-    zh: "作品超过打印床尺寸时，自动把模型切成多块，分别打印后再拼接。会生成一个包含多个 3MF 文件的压缩包。",
-    en: "When the artwork exceeds the print bed, the model is automatically split into tiles to print separately and assemble afterwards. Produces a ZIP containing multiple 3MF files.",
+    zh: "把作品分块打印后再拼接，3MF 文件会打包为 ZIP。开启大画幅时会关闭挂件环。",
+    en: "Split the artwork into tiles for printing and assembly. The 3MF files are packaged in a ZIP. Turning on Large Format turns off the keychain loop.",
   },
   large_format_warning_native_unavailable: {
     zh: "此 SVG 暂不支持原生大画幅切片，已改用栅格切片。",
@@ -6745,8 +6826,8 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "Rotation Angle",
   },
   loop_angle_hint: {
-    zh: "挂件环相对于模型的旋转角度（度）。0° 为竖直向上，正值顺时针旋转。",
-    en: "Rotation angle of the loop relative to the model (in degrees). 0° is vertical upward; positive values rotate clockwise.",
+    zh: "挂件环绕附着点旋转。从上方看，0° 朝向图案顶部，正值逆时针旋转。",
+    en: "The loop rotates around its attachment point. Viewed from above, 0° points toward the top of the artwork and positive angles turn counterclockwise.",
   },
   loop_position_preset: {
     zh: "位置预设",
@@ -6757,16 +6838,16 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "X Offset",
   },
   loop_offset_x_hint: {
-    zh: "挂件环中心相对于模型中心的水平偏移（毫米）。正值向右，负值向左。",
-    en: "Horizontal offset of the loop center from the model center (in mm). Positive moves right, negative moves left.",
+    zh: "挂件环相对预设位置的水平偏移（毫米）。正值向右，负值向左。",
+    en: "Horizontal offset from the preset position (in mm). Positive moves right, negative moves left.",
   },
   loop_offset_y: {
     zh: "Y 偏移",
     en: "Y Offset",
   },
   loop_offset_y_hint: {
-    zh: "挂件环相对当前预设吸附点的垂直偏移（毫米）。顶部居中且未旋转时，向内移动会限制在模型局部轮廓处。",
-    en: "Vertical offset from the current preset anchor (in mm). For an unrotated top-center loop, inward movement is clamped at the model's local contour.",
+    zh: "挂件环相对预设位置的垂直偏移（毫米）。正值向上，负值向下。",
+    en: "Vertical offset from the preset position (in mm). Positive moves up, negative moves down.",
   },
   loop_preset_top_center: {
     zh: "上中",
@@ -8102,6 +8183,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "拖放或点击上传图片进行矢量化",
     en: "Drag & drop or click to upload an image for vectorization",
   },
+  "vec.svg_input_hint": {
+    zh: "SVG 已经是矢量图，请在「图像转换」中直接上传。",
+    en: "SVG is already a vector format. Upload this file directly in Converter.",
+  },
   "vec.basic_params": {
     zh: "基础参数",
     en: "Basic Parameters",
@@ -8273,6 +8358,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   "vec.svg_preview": {
     zh: "SVG 预览",
     en: "SVG Preview",
+  },
+  "vec.compare_slider": {
+    zh: "对比预览中的原图占比",
+    en: "Original image percentage",
   },
   "vec.shapes": {
     zh: "形状数",
@@ -8819,6 +8908,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "导入的配方同时启用了拼图模式和挂件环。为保持状态有效，挂件环已被禁用。",
     en: "The imported recipe enabled both puzzle mode and a keychain loop. The loop has been disabled to keep the state valid.",
   },
+  recipe_import_warning_large_format_conflict_loop: {
+    zh: "导入的配方开启了大画幅分块，已关闭挂件环。",
+    en: "The keychain loop was turned off because the imported recipe uses large-format tiling.",
+  },
   recipe_import_warning_back_labels_unavailable: {
     zh: "导入的配方启用了拼图背面标签。当前版本暂不支持背面标签，已自动关闭。",
     en: "The imported recipe enabled puzzle back labels. Back labels are not available in this version and have been disabled.",
@@ -8910,6 +9003,26 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   workshop_runtime_load_failed: {
     zh: "模块加载失败",
     en: "Module failed to load",
+  },
+  workshop_runtime_disconnected: {
+    zh: "模块连接已断开。未保存的编辑可能无法恢复。",
+    en: "The module disconnected. Unsaved edits may be lost.",
+  },
+  workshop_runtime_reload: {
+    zh: "重新加载模块",
+    en: "Reload module",
+  },
+  workshop_project_snapshots_unsupported: {
+    zh: "当前创意工坊模块版本不支持工程快照。请安装支持快照的版本。",
+    en: "This Workshop module version does not support project snapshots. Install a version that supports snapshots.",
+  },
+  workshop_project_save_disconnected: {
+    zh: "创意工坊模块连接已断开。请在创意工坊重新打开或重新加载模块，再保存工程。",
+    en: "The Workshop module disconnected. Reopen or reload it in Creative Workshop, then try saving again.",
+  },
+  workshop_project_restore_disconnected: {
+    zh: "创意工坊模块连接已断开。请在创意工坊重新打开或重新加载模块，再重试打开工程。",
+    en: "The Workshop module disconnected. Reopen or reload it in Creative Workshop, then try opening the project again.",
   },
   "workshop.manager.eyebrow": {
     zh: "Lumina Studio",
@@ -9051,6 +9164,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "目录签名验证失败，未显示任何模块。",
     en: "Catalog signature verification failed. No modules are shown.",
   },
+  "workshop.manager.catalogUnavailable": {
+    zh: "暂时无法加载创意工坊目录，请检查网络后重试。",
+    en: "Unable to load the Workshop catalog. Check your network and try again.",
+  },
   "workshop.manager.retry": {
     zh: "重试",
     en: "Retry",
@@ -9072,8 +9189,12 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "The module operation failed. Existing installation and project data were not replaced.",
   },
   "workshop.manager.downloadNetworkError": {
-    zh: "无法从 GitHub 下载模块。请检查网络；若 GitHub 连接不稳定，可开启网络加速器后重试。现有安装和工程数据已保留。",
-    en: "Couldn't download the module from GitHub. Check your connection; if GitHub is unreliable, try a network accelerator, then retry. Your installed modules and projects have been kept.",
+    zh: "插件包暂时无法下载，请检查网络后重试。",
+    en: "The plugin package is temporarily unavailable. Check your network and try again.",
+  },
+  "workshop.manager.downloadTimeout": {
+    zh: "网络连接超时，请检查网络后重试。",
+    en: "The connection timed out. Check your network and try again.",
   },
   "workshop.manager.recipeImportSaveError": {
     zh: "无法把分享配方交给模块；转换器内容仍然可用。",
@@ -9179,6 +9300,42 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "将图像交给转换器",
     en: "Hand images to the converter",
   },
+  "workshop.manager.permission.material.import": {
+    zh: "经你确认后导入耗材到耗材库",
+    en: "Import materials into the material library after you confirm",
+  },
+  "workshop.materialImport.title": {
+    zh: "导入耗材",
+    en: "Import material",
+  },
+  "workshop.materialImport.description": {
+    zh: "此模块请求把一个耗材归档导入你的耗材库。Lumina 会先校验归档，失败时不会留下任何改动。",
+    en: "This module asks to import one material archive into your material library. Lumina validates the archive first and leaves no changes if the import fails.",
+  },
+  "workshop.materialImport.module": {
+    zh: "模块",
+    en: "Module",
+  },
+  "workshop.materialImport.publisher": {
+    zh: "发布者",
+    en: "Publisher",
+  },
+  "workshop.materialImport.review": {
+    zh: "审核等级",
+    en: "Review level",
+  },
+  "workshop.materialImport.file": {
+    zh: "文件",
+    en: "File",
+  },
+  "workshop.materialImport.summary": {
+    zh: "由模块提供的说明（Lumina 未核实）",
+    en: "Provided by the module (not verified by Lumina)",
+  },
+  "workshop.materialImport.confirm": {
+    zh: "导入",
+    en: "Import",
+  },
   "workshop.manager.uninstallTitle": {
     zh: "卸载模块",
     en: "Uninstall module",
@@ -9244,12 +9401,12 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "Unreviewed: this version has no review record.",
   },
   "workshop.backend.capabilities": {
-    zh: "模块声明需要",
-    en: "The module says it needs",
+    zh: "模块声明",
+    en: "Module declaration",
   },
   "workshop.backend.noCapabilities": {
-    zh: "模块声明不需要联网、启动其他程序或访问任务文件夹以外的文件。",
-    en: "The module says it doesn't need network access, other programs, or files outside its task folder.",
+    zh: "模块声明不会联网、启动其他程序或访问任务文件夹以外的文件。",
+    en: "The module declares that it will not access the network, start other programs, or access files outside its task folder.",
   },
   "workshop.backend.capability.network": {
     zh: "联网",
@@ -9263,10 +9420,6 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     zh: "访问任务文件夹以外的文件",
     en: "Files outside its task folder",
   },
-  "workshop.backend.declarationNotice": {
-    zh: "后端在本机运行，权限与你的账户相同。",
-    en: "The backend runs on this computer with the same permissions as your account.",
-  },
   "workshop.backend.footprint": {
     zh: "下载与磁盘占用",
     en: "Download and disk space",
@@ -9274,6 +9427,10 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   "workshop.backend.newDownload": {
     zh: "需要下载约 {bytes}",
     en: "About {bytes} to download",
+  },
+  "workshop.backend.newDownloadPartial": {
+    zh: "已知需下载约 {bytes}，总量待确认",
+    en: "About {bytes} of known downloads. The total is still being determined.",
   },
   "workshop.backend.environmentReused": {
     zh: "本机已有相同的运行环境，直接复用，不用再下载运行库。",
@@ -9316,8 +9473,264 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "This copy of Lumina is missing the tool needed to install backends.",
   },
   "workshop.backend.unreviewedWarning": {
-    zh: "这段代码未经审核，是否安全取决于发布者。",
-    en: "This code hasn't been reviewed, so whether it's safe depends on its publisher.",
+    zh: "后端以你的账户权限运行，可以读取、修改或删除你能访问的本地文件，也可以执行代码。仅在信任开发者时继续。",
+    en: "The backend runs with your account permissions. It can read, modify, or delete local files you can access and can execute code. Continue only if you trust the developer.",
+  },
+  "workshop.backend.unreviewedRisk": {
+    zh: "安全风险 · 未经审查的后端",
+    en: "Security risk · Unreviewed backend",
+  },
+  "workshop.backend.sources": {
+    zh: "首选下载源",
+    en: "Preferred download sources",
+  },
+  "workshop.backend.sourcePlan": {
+    zh: "预计首选下载源",
+    en: "Expected download sources",
+  },
+  "workshop.backend.sourcePlanFiles": {
+    zh: "{source} · {count} 个文件 · {size}",
+    en: "{source} · {count} file(s) · {size}",
+  },
+  "workshop.backend.sourcePending": {
+    zh: "来源待确认",
+    en: "Source pending",
+  },
+  "workshop.backend.source.tuna": {
+    zh: "清华 PyPI 镜像",
+    en: "Tsinghua PyPI mirror",
+  },
+  "workshop.backend.source.python": {
+    zh: "Python 解释器",
+    en: "Python interpreter",
+  },
+  "workshop.backend.source.wheels": {
+    zh: "Python 依赖包",
+    en: "Python dependencies",
+  },
+  "workshop.backend.source.models": {
+    zh: "模型",
+    en: "Models",
+  },
+  "workshop.backend.source.artifacts": {
+    zh: "附加文件",
+    en: "Additional files",
+  },
+  "workshop.backend.source.auto": {
+    zh: "自动 · 失败后尝试备用源",
+    en: "Automatic · Try another source on failure",
+  },
+  "workshop.backend.source.original": {
+    zh: "原始地址",
+    en: "Original source",
+  },
+  "workshop.backend.artifact": {
+    zh: "附加文件 {file}（{bytes}，许可 {license}）",
+    en: "Additional file {file} ({bytes}, license {license})",
+  },
+  "workshop.backend.phase.python-download": {
+    zh: "下载 Python",
+    en: "Downloading Python",
+  },
+  "workshop.backend.phase.python-install": {
+    zh: "解包并安装 Python",
+    en: "Extracting and installing Python",
+  },
+  "workshop.backend.phase.wheel-download": {
+    zh: "下载运行库",
+    en: "Downloading libraries",
+  },
+  "workshop.backend.phase.file-download": {
+    zh: "下载模型与附加文件",
+    en: "Downloading models and additional files",
+  },
+  "workshop.backend.phase.variant-download": {
+    zh: "下载加速运行库",
+    en: "Downloading acceleration libraries",
+  },
+  "workshop.backend.phase.variant-install": {
+    zh: "安装加速运行库",
+    en: "Installing acceleration libraries",
+  },
+  "workshop.backend.variantCancelled": {
+    zh: "已取消加速准备，当前可使用 CPU。",
+    en: "Acceleration setup was cancelled. CPU remains available.",
+  },
+  "workshop.backend.retryAcceleration": {
+    zh: "重试加速安装",
+    en: "Retry acceleration setup",
+  },
+  "workshop.backend.phase.variant-check": {
+    zh: "检查加速后端",
+    en: "Checking the accelerated backend",
+  },
+  "workshop.backend.phase.complete": {
+    zh: "安装完成",
+    en: "Installation complete",
+  },
+  "workshop.backend.progress.step": {
+    zh: "第 {index}/{count} 步",
+    en: "Step {index} of {count}",
+  },
+  "workshop.backend.progress.overall": {
+    zh: "安装总进度",
+    en: "Overall installation progress",
+  },
+  "workshop.backend.progress.starting": {
+    zh: "正在准备安装",
+    en: "Preparing installation",
+  },
+  "workshop.backend.progress.currentFile": {
+    zh: "当前文件",
+    en: "Current file",
+  },
+  "workshop.backend.progress.fileIndex": {
+    zh: "第 {index}/{count} 个",
+    en: "{index} of {count}",
+  },
+  "workshop.backend.progress.phaseBytes": {
+    zh: "本阶段已下载",
+    en: "This phase",
+  },
+  "workshop.backend.progress.speed": {
+    zh: "下载速度",
+    en: "Speed",
+  },
+  "workshop.backend.progress.phaseRemaining": {
+    zh: "本阶段剩余",
+    en: "Phase time left",
+  },
+  "workshop.backend.progress.totalBytes": {
+    zh: "合计已下载",
+    en: "Total downloaded",
+  },
+  "workshop.backend.progress.totalRemaining": {
+    zh: "全部下载剩余",
+    en: "All downloads left",
+  },
+  "workshop.backend.progress.measuring": {
+    zh: "测速中",
+    en: "Measuring",
+  },
+  "workshop.backend.progress.calculating": {
+    zh: "计算中",
+    en: "Calculating",
+  },
+  "workshop.backend.progress.unknown": {
+    zh: "未知",
+    en: "Unknown",
+  },
+  "workshop.backend.progress.done": {
+    zh: "已完成",
+    en: "Done",
+  },
+  "workshop.backend.progress.downloadsDone": {
+    zh: "下载已完成",
+    en: "Downloads finished",
+  },
+  "workshop.backend.progress.etaSeconds": {
+    zh: "约 {count} 秒",
+    en: "About {count} sec",
+  },
+  "workshop.backend.progress.etaMinutes": {
+    zh: "约 {count} 分钟",
+    en: "About {count} min",
+  },
+  "workshop.backend.progress.cancelling": {
+    zh: "正在取消…",
+    en: "Cancelling…",
+  },
+  "workshop.backend.downloadFile": {
+    zh: "{file} · {source} · 第 {index}/{count} 个",
+    en: "{file} · {source} · File {index} of {count}",
+  },
+  "workshop.backend.downloadBytes": {
+    zh: "本阶段已下载 {received} / {total}",
+    en: "Downloaded in this phase {received} / {total}",
+  },
+  "workshop.backend.downloadFileBytes": {
+    zh: "当前文件已下载 {received} / {total}",
+    en: "Current file {received} / {total}",
+  },
+  "workshop.backend.downloadOverall": {
+    zh: "合计已下载 {received} / {total}",
+    en: "Total downloaded {received} / {total}",
+  },
+  "workshop.backend.downloadAbout": {
+    zh: "约 {bytes}",
+    en: "about {bytes}",
+  },
+  "workshop.backend.downloadKnownSizes": {
+    zh: "已知部分约 {bytes}",
+    en: "about {bytes} with known sizes",
+  },
+  "workshop.backend.downloadOverallEtaSeconds": {
+    zh: "全部下载约剩 {count} 秒",
+    en: "About {count} sec for all downloads",
+  },
+  "workshop.backend.downloadOverallEtaMinutes": {
+    zh: "全部下载约剩 {count} 分钟",
+    en: "About {count} min for all downloads",
+  },
+  "workshop.manager.archive.resolving": {
+    zh: "准备扩展包",
+    en: "Preparing the extension package",
+  },
+  "workshop.manager.archive.downloading": {
+    zh: "下载扩展包",
+    en: "Downloading the extension package",
+  },
+  "workshop.manager.archive.uploading": {
+    zh: "传输本地扩展包",
+    en: "Transferring the local package",
+  },
+  "workshop.manager.archive.localFile": {
+    zh: "本地文件",
+    en: "Local file",
+  },
+  "workshop.manager.archive.uploadedBytes": {
+    zh: "已传输 {received} / {total}",
+    en: "Transferred {received} / {total}",
+  },
+  "workshop.manager.archive.verifying": {
+    zh: "校验扩展包",
+    en: "Verifying the extension package",
+  },
+  "workshop.manager.archive.installing": {
+    zh: "安装扩展包",
+    en: "Installing the extension package",
+  },
+  "workshop.storage.wheelCache": {
+    zh: "已校验的运行库下载缓存 {count} 个文件，共 {bytes}",
+    en: "Verified library download cache · {count} files, {bytes}",
+  },
+  "workshop.backend.downloadSizeUnknown": {
+    zh: "总量未知",
+    en: "Unknown total",
+  },
+  "workshop.backend.downloadMeter": {
+    zh: "下载进度",
+    en: "Download progress",
+  },
+  "workshop.backend.downloadSpeed": {
+    zh: "{speed}/秒",
+    en: "{speed}/s",
+  },
+  "workshop.backend.downloadEtaSeconds": {
+    zh: "本阶段约剩 {count} 秒",
+    en: "About {count} sec left in this phase",
+  },
+  "workshop.backend.downloadEtaMinutes": {
+    zh: "本阶段约剩 {count} 分钟",
+    en: "About {count} min left in this phase",
+  },
+  "workshop.backend.downloadFileEtaSeconds": {
+    zh: "当前文件约剩 {count} 秒",
+    en: "About {count} sec left for this file",
+  },
+  "workshop.backend.downloadFileEtaMinutes": {
+    zh: "当前文件约剩 {count} 分钟",
+    en: "About {count} min left for this file",
   },
   "workshop.backend.acknowledgeUnreviewed": {
     zh: "我信任发布者，允许运行未经审核的代码",
@@ -10570,8 +10983,8 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "Failed to load cloud LUT library",
   },
   lut_sync_catalog_not_configured: {
-    zh: "尚未配置云端 LUT 库。本地 LUT 仍可离线使用；配置 LUMINA_LUT_REGISTRY_URL 后会显示云端 LUT。",
-    en: "Cloud LUT registry is not configured. Local LUTs remain available offline; configure LUMINA_LUT_REGISTRY_URL to show cloud LUTs.",
+    zh: "尚未配置云端 LUT 库，本地 LUT 仍可离线使用。可在「来源设置」中选择 GitHub 目录或自定义镜像。",
+    en: "Cloud LUT catalog is not configured. Local LUTs remain available offline; choose GitHub catalog or a custom mirror in Source settings.",
   },
   lut_sync_catalog_refresh_success: {
     zh: "云端 LUT 目录已刷新。",
@@ -10698,8 +11111,8 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
     en: "Failed to load cloud material library",
   },
   mat_sync_catalog_not_configured: {
-    zh: "尚未配置云端耗材库。本地耗材库仍可离线使用；配置 LUMINA_MATERIAL_REGISTRY_URL 后会显示云端耗材。",
-    en: "Cloud material registry is not configured. The local material library remains available offline; configure LUMINA_MATERIAL_REGISTRY_URL to show cloud materials.",
+    zh: "尚未配置云端耗材库，本地耗材仍可离线使用。可在「来源设置」中选择 GitHub 目录或自定义镜像。",
+    en: "Cloud material catalog is not configured. Local materials remain available offline; choose GitHub catalog or a custom mirror in Source settings.",
   },
   mat_sync_catalog_refresh_success: {
     zh: "云端耗材目录已刷新。",
@@ -10768,6 +11181,22 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   mat_sync_install_success: {
     zh: "耗材已下载并安装到本地。",
     en: "Material downloaded and installed locally.",
+  },
+  mat_sync_busy_error: {
+    zh: "耗材库正在入库，请稍候重试。",
+    en: "The material library is busy; please retry shortly.",
+  },
+  mat_sync_network_error: {
+    zh: "耗材下载连接失败，请检查网络后重试。",
+    en: "Material download failed; check your network and retry.",
+  },
+  mat_sync_timeout_error: {
+    zh: "耗材下载连接超时，请检查网络后重试。",
+    en: "Material download timed out; check your network and retry.",
+  },
+  mat_sync_package_error: {
+    zh: "耗材包完整性校验失败，请重新下载。",
+    en: "Material package validation failed; download it again.",
   },
   mat_sync_install_failed: {
     zh: "耗材下载失败",
@@ -11055,6 +11484,18 @@ export const translations: Record<string, Record<"zh" | "en", string>> = {
   mat_gradient_library_fit_error_label: {
     zh: "拟合误差",
     en: "Fit Error",
+  },
+  mat_gradient_library_card_official: {
+    zh: "官方",
+    en: "Official",
+  },
+  mat_gradient_library_card_self_calibrated: {
+    zh: "自测校准",
+    en: "Self-calibrated",
+  },
+  mat_gradient_library_card_used_count: {
+    zh: "已用 {count} 次",
+    en: "Used {count}×",
   },
   mat_gradient_library_layer_height_label: {
     zh: "采集层高",

@@ -1,6 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import type { WorkshopBackendStatus } from "../../api/workshop";
+import type {
+  WorkshopBackendProgress,
+  WorkshopBackendStatus,
+  WorkshopDownloadPreferences,
+} from "../../api/workshop";
 import Button from "../../components/ui/Button";
 import Checkbox from "../../components/ui/Checkbox";
 import CloseButton from "../../components/ui/CloseButton";
@@ -10,7 +14,9 @@ import {
   wellPadClass,
 } from "../../components/ui/panelPrimitives";
 import { useI18n } from "../../i18n/context";
+import { BackendDownloadSources } from "./BackendDownloadSources";
 import { formatBytes } from "./backendSetup";
+import { PreparationProgress } from "./PreparationProgress";
 import { backendDialogShellClass, backendDialogTitleClass } from "./dialogClasses";
 
 export type BackendSetupPhase = "review" | "preparing" | "failed";
@@ -19,11 +25,14 @@ interface BackendSetupDialogProps {
   moduleName: string;
   status: WorkshopBackendStatus;
   phase: BackendSetupPhase;
-  progress: { completed: number; total: number; phase: string } | null;
+  progress: WorkshopBackendProgress | null;
+  cancelling?: boolean;
   failureCode: string | null;
+  failureDetail?: string | null;
   /** Why the last cancel request failed; preparation is still running. */
   cancelError?: string | null;
-  onConfirm(acknowledgeUnreviewed: boolean): void;
+  onConfirm(acknowledgeUnreviewed: boolean, sources?: WorkshopDownloadPreferences): void;
+  onRetry(): void;
   onCancel(): void;
 }
 
@@ -37,23 +46,37 @@ export function BackendSetupDialog({
   status,
   phase,
   progress,
+  cancelling = false,
   failureCode,
+  failureDetail,
   cancelError = null,
   onConfirm,
+  onRetry,
   onCancel,
 }: BackendSetupDialogProps) {
   const { t, lang } = useI18n();
   const [acknowledged, setAcknowledged] = useState(false);
-  const unreviewed = status.requires_unreviewed_confirmation;
+  const [sources, setSources] = useState<WorkshopDownloadPreferences>(status.download_preferences ?? {});
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (phase === "preparing") heading.current?.focus();
+  }, [phase]);
+  const needsAcknowledgement = status.requires_unreviewed_confirmation;
   const blocked = status.blocked;
   const unavailable =
     !status.platform_supported || !status.tool_available || blocked;
   const dependencies = status.dependencies;
-  const newModels = status.models.filter((model) => !model.shared);
-  const newBytes =
+  const files = [...status.models, ...(status.artifacts ?? [])];
+  const newFiles = files.filter((file) => !file.shared);
+  const acceleration = status.variants.find((variant) => variant.id === status.acceleration && variant.available);
+  const newBytes = status.download_estimate?.bytes ?? (
     (dependencies?.new_download_bytes ?? 0) +
+    (acceleration?.dependencies?.new_download_bytes ?? 0) +
     status.interpreter_download_bytes +
-    newModels.reduce((total, model) => total + model.bytes, 0);
+    newFiles.reduce((total, file) => total + file.bytes, 0));
+  const sizeIncomplete = status.download_estimate?.incomplete ?? (
+    (dependencies?.unknown_size_packages ?? 0)
+    + (acceleration?.dependencies?.unknown_size_packages ?? 0) > 0);
   const confirmLabel =
     status.authorization === "required"
       ? t("workshop.backend.authorizeAndPrepare")
@@ -61,8 +84,7 @@ export function BackendSetupDialog({
   const variantNames = status.variants
     .filter((variant) => variant.available)
     .map((variant) => (lang === "zh" ? variant.name["zh-CN"] : variant.name["en-US"]));
-  const title = t("workshop.backend.setupTitle");
-
+  const title = t(phase === "preparing" ? "workshop.backend.preparing" : "workshop.backend.setupTitle");
   return (
     <div
       role="dialog"
@@ -70,19 +92,33 @@ export function BackendSetupDialog({
       aria-label={title}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-sm"
     >
-      <section className={cx(backendDialogShellClass, "max-w-xl")}>
+      <section className={cx(backendDialogShellClass, "max-w-xl max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-y-contain")}>
         <div className="flex items-start justify-between gap-3">
-          <h2 className={backendDialogTitleClass}>{title}</h2>
+          <h2 ref={heading} tabIndex={-1} className={cx(backendDialogTitleClass, "focus:outline-none")}>{title}</h2>
           {phase !== "preparing" ? (
             <CloseButton label={t("common_close")} onClick={onCancel} />
           ) : null}
         </div>
-        <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">
-          {t("workshop.backend.setupIntro").replace("{name}", moduleName)}
-        </p>
-        <p className="mt-3 text-sm font-medium text-slate-800 dark:text-slate-100">
-          {t(`workshop.backend.review.${status.review_level}`)}
-        </p>
+        {phase === "preparing" ? (
+          <p className="mt-1 truncate text-sm text-slate-600 dark:text-slate-300" title={moduleName}>
+            {moduleName}
+          </p>
+        ) : (
+          <>
+            <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">
+              {t("workshop.backend.setupIntro").replace("{name}", moduleName)}
+            </p>
+            <p className="mt-3 text-sm font-medium text-slate-800 dark:text-slate-100">
+              {t(`workshop.backend.review.${status.review_level}`)}
+            </p>
+          </>
+        )}
+        {phase !== "preparing" && status.review_level === "unreviewed" ? (
+          <StatusBanner tone="error" role="alert" className="mt-4">
+            <strong className="block">{t("workshop.backend.unreviewedRisk")}</strong>
+            {t("workshop.backend.unreviewedWarning")}
+          </StatusBanner>
+        ) : null}
 
         {phase === "review" ? (
           <>
@@ -101,21 +137,22 @@ export function BackendSetupDialog({
                       {t(`workshop.backend.capability.${capability.name}`)}
                     </p>
                     <p className="mt-1 text-xs leading-5 text-slate-600 dark:text-slate-300">
-                      {capability.reason}
+                      {(lang === "zh" ? capability.reason_i18n?.zh_cn : capability.reason_i18n?.en_us)
+                        ?? capability.reason}
                     </p>
                   </li>
                 ))}
               </ul>
             )}
-            <p className="mt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
-              {t("workshop.backend.declarationNotice")}
-            </p>
-
             <h3 className="mt-5 text-sm font-semibold text-slate-900 dark:text-slate-50">
               {t("workshop.backend.footprint")}
             </h3>
-            <ul className="mt-2 flex flex-col gap-1 text-xs leading-5 text-slate-600 dark:text-slate-300">
-              <li>{t("workshop.backend.newDownload").replace("{bytes}", formatBytes(newBytes))}</li>
+            <p className="mt-2 text-xs leading-5 text-slate-600 dark:text-slate-300">
+              {t(sizeIncomplete ? "workshop.backend.newDownloadPartial" : "workshop.backend.newDownload")
+                .replace("{bytes}", formatBytes(newBytes))}
+            </p>
+            <BackendDownloadSources status={status} preferences={sources} disabled={unavailable} onChange={setSources} />
+            <ul className="mt-3 flex flex-col gap-1 text-xs leading-5 text-slate-600 dark:text-slate-300">
               {dependencies?.environment_reused ? (
                 <li>{t("workshop.backend.environmentReused")}</li>
               ) : dependencies ? (
@@ -150,6 +187,15 @@ export function BackendSetupDialog({
                   {model.shared ? ` · ${t("workshop.backend.shared")}` : ""}
                 </li>
               ))}
+              {(status.artifacts ?? []).map((file) => (
+                <li key={file.id}>
+                  {t("workshop.backend.artifact")
+                    .replace("{file}", file.file_name)
+                    .replace("{bytes}", formatBytes(file.bytes))
+                    .replace("{license}", file.license)}
+                  {file.shared ? ` · ${t("workshop.backend.shared")}` : ""}
+                </li>
+              ))}
               {variantNames.length > 0 ? (
                 <li>
                   {t("workshop.backend.variantsAvailable").replace(
@@ -174,19 +220,14 @@ export function BackendSetupDialog({
               </StatusBanner>
             ) : null}
 
-            {unreviewed && !unavailable ? (
+            {needsAcknowledgement && !unavailable ? (
               <div className="mt-4">
-                <StatusBanner tone="warning">
-                  {t("workshop.backend.unreviewedWarning")}
-                </StatusBanner>
-                <div className="mt-2">
-                  <Checkbox
-                    appearance="checkbox"
-                    label={t("workshop.backend.acknowledgeUnreviewed")}
-                    checked={acknowledged}
-                    onChange={setAcknowledged}
-                  />
-                </div>
+                <Checkbox
+                  appearance="checkbox"
+                  label={t("workshop.backend.acknowledgeUnreviewed")}
+                  checked={acknowledged}
+                  onChange={setAcknowledged}
+                />
               </div>
             ) : null}
 
@@ -199,36 +240,41 @@ export function BackendSetupDialog({
               <Button
                 label={confirmLabel}
                 variant="primary"
-                disabled={unavailable || (unreviewed && !acknowledged)}
-                onClick={() => onConfirm(unreviewed && acknowledged)}
+                disabled={unavailable || (needsAcknowledgement && !acknowledged)}
+                onClick={() => onConfirm(
+                  needsAcknowledgement && acknowledged,
+                  Object.keys(sources).length > 0 ? sources : undefined,
+                )}
               />
             </div>
           </>
         ) : null}
 
         {phase === "preparing" ? (
-          <div className="mt-5">
-            <p role="status" className="text-sm text-slate-700 dark:text-slate-200">
-              {t("workshop.backend.preparing")}
-              {progress ? ` · ${t(`workshop.backend.phase.${progress.phase}`)}` : ""}
-            </p>
-            <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[color:var(--surface-section-muted)]">
-              <div
-                className="h-full rounded-full bg-blue-600 transition-[width]"
-                style={{
-                  width: `${progress && progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 5}%`,
-                }}
-              />
-            </div>
-            {cancelError ? (
-              <StatusBanner tone="error" role="alert" className="mt-4">
-                {cancelError}
-              </StatusBanner>
-            ) : null}
-            <div className="mt-5 flex justify-end">
+          <div className="mt-4 text-sm">
+            <PreparationProgress progress={progress} estimate={{ bytes: newBytes, incomplete: sizeIncomplete }} />
+            {/* Fixed-height footer: the cancel notice sits in a reserved slot beside the button. */}
+            <div className="mt-5 flex min-h-12 items-center justify-end gap-3">
+              <div className="min-w-0 flex-1">
+                {cancelError ? (
+                  <p
+                    role="alert"
+                    className="line-clamp-3 break-words text-xs leading-4 text-red-600 dark:text-red-400"
+                    title={cancelError}
+                  >
+                    {cancelError}
+                  </p>
+                ) : cancelling ? (
+                  <p role="status" className="truncate text-xs leading-4 text-slate-500 dark:text-slate-400">
+                    {t("workshop.backend.progress.cancelling")}
+                  </p>
+                ) : null}
+              </div>
               <Button
                 label={t("workshop.backend.cancelPreparation")}
                 variant="secondary"
+                className="shrink-0"
+                loading={cancelling}
                 onClick={onCancel}
               />
             </div>
@@ -239,9 +285,11 @@ export function BackendSetupDialog({
           <div className="mt-5">
             <StatusBanner tone="error">
               {t("workshop.backend.prepareFailed").replace("{code}", failureCode ?? "unknown")}
+              {failureDetail ? <p className="mt-1 break-words">{failureDetail}</p> : null}
             </StatusBanner>
-            <div className="mt-5 flex justify-end">
+            <div className="mt-5 flex justify-end gap-2">
               <Button label={t("workshop.manager.close")} variant="secondary" onClick={onCancel} />
+              <Button label={t("workshop.manager.retry")} variant="primary" onClick={onRetry} />
             </div>
           </div>
         ) : null}

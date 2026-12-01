@@ -27,6 +27,50 @@ class CoreValidationError(CoreError):
         super().__init__(detail=detail, error_type="core_validation_error")
 
 
+class MaterialSyncBusyError(CoreError, RuntimeError):
+    def __init__(self, detail: str = "耗材库正在入库，请稍候重试。 / The material library is busy; please retry shortly."):
+        super().__init__(detail, "material_sync_busy")
+
+
+class MaterialRegistryNetworkError(CoreError, RuntimeError):
+    def __init__(self, detail: str = "耗材下载连接失败，请检查网络后重试。 / Material download failed; check your network and retry."):
+        super().__init__(detail, "material_registry_network")
+
+
+class MaterialRegistryTimeoutError(MaterialRegistryNetworkError):
+    def __init__(self, detail: str = "耗材下载连接超时，请检查网络后重试。 / Material download timed out; check your network and retry."):
+        super().__init__(detail)
+        self.error_type = "material_registry_timeout"
+
+
+class MaterialRegistryPackageError(CoreValidationError, ValueError):
+    def __init__(self, detail: str = "耗材包完整性校验失败，请重新下载。 / Material package validation failed; download it again."):
+        super().__init__(detail)
+        self.error_type = "material_registry_package_invalid"
+
+
+class CoatingLayerHeightError(CoreValidationError):
+    """The selected nozzle cannot divide the requested film into printable layers."""
+
+
+class KeychainPlacementError(CoreValidationError):
+    """The final ring cannot be printed as an attached part with an open bore."""
+
+    @classmethod
+    def detached(cls) -> KeychainPlacementError:
+        return cls(
+            "挂件环与主体没有实体接合。请调整挂件环的位置、角度或偏移。 / "
+            "The keychain loop has no solid joint to the model. Adjust its position, angle or offsets."
+        )
+
+    @classmethod
+    def blocked(cls) -> KeychainPlacementError:
+        return cls(
+            "挂孔已被主体完全堵住。请调整挂件环的位置、角度或偏移。 / "
+            "The model completely blocks the keychain hole. Adjust the loop position, angle or offsets."
+        )
+
+
 class MaterialArchiveUnavailableError(CoreValidationError):
     """A selected conversion material is missing or has unusable calibration data."""
 
@@ -47,6 +91,50 @@ class TemplateSlotCapacityError(CoreValidationError):
             f"{required_slots} slots or use fewer materials."
         )
         self.error_type = "template_slot_capacity"
+
+
+class TemplateMaterialMappingError(CoreValidationError):
+    """An imported template has unresolved material-to-nozzle assignments."""
+
+    def __init__(self, field: str, material_count: int, value_count: int, mapping_mode: str) -> None:
+        self.field = field
+        self.material_count = material_count
+        self.value_count = value_count
+        self.mapping_mode = mapping_mode
+        super().__init__(
+            f"The selected 3MF template has incomplete nozzle assignments "
+            f"({value_count} entries for {material_count} materials) in {mapping_mode} mode. Open it in "
+            "Bambu Studio, assign every material to a nozzle, then save and import "
+            "the project again. Alternatively, select automatic material grouping "
+            "in Bambu Studio before saving and importing the template."
+        )
+        self.error_type = "template_material_mapping"
+
+    def __reduce__(self) -> tuple[type[TemplateMaterialMappingError], tuple[str, int, int, str]]:
+        return type(self), (self.field, self.material_count, self.value_count, self.mapping_mode)
+
+
+class TemplateLayoutError(CoreValidationError):
+    """A source project's native settings cannot be projected without data loss."""
+
+    def __init__(self, layout: Mapping[str, Any]) -> None:
+        self.layout = {
+            key: layout[key] for key in (
+                "field", "domain", "source_slots", "target_slots", "actual_length",
+                "source_slicer", "source_version", "reason",
+            ) if key in layout
+        }
+        field = self.layout.get("field", "settings")
+        super().__init__(
+            f"自定义 3MF 模板的 {field} 无法对应到本次导出的耗材槽位。"
+            "请在原切片软件中检查耗材与喷头配置，重新保存并导入模板。 / "
+            f"The custom 3MF template field {field} cannot be mapped to the exported material slots. "
+            "Check the material and nozzle settings in the original slicer, then save and import the template again."
+        )
+        self.error_type = "template_layout_error"
+
+    def __reduce__(self) -> tuple[type[TemplateLayoutError], tuple[dict[str, Any]]]:
+        return type(self), (self.layout,)
 
 
 class NativeMaterialSelectionError(CoreValidationError):
@@ -90,6 +178,41 @@ class CoreProcessingError(CoreError):
 
     def __init__(self, detail: str):
         super().__init__(detail=detail, error_type="core_processing_error")
+
+
+class PreviewCacheStorageError(CoreError):
+    """The temporary volume could not accommodate a preview cache artifact."""
+
+    code = "preview_cache_insufficient_storage"
+    message = (
+        "预览缓存所在磁盘空间不足。请在该磁盘释放空间后重试。 / "
+        "There is not enough disk space for the preview cache. "
+        "Free up space on the drive that stores temporary files and try again."
+    )
+
+    def __init__(
+        self, field: str, requested_bytes: int | None, free_bytes: int | None,
+    ) -> None:
+        self.field = field
+        self.requested_bytes = requested_bytes
+        self.free_bytes = free_bytes
+        super().__init__(self.message, self.code)
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[PreviewCacheStorageError], tuple[str, int | None, int | None]]:
+        return type(self), (self.field, self.requested_bytes, self.free_bytes)
+
+
+class PreviewCacheShortWriteError(PreviewCacheStorageError):
+    """The writer reported an incomplete array without confirming the reason."""
+
+    code = "preview_cache_short_write"
+    message = (
+        "预览缓存未能写完。请检查临时目录所在磁盘的可用空间、配额及目录的写入权限，然后重试。 / "
+        "The preview cache could not be written in full. Check free space, disk quota, "
+        "and write access to the temporary directory, then try again."
+    )
 
 
 class NativeSvgInvalidError(CoreValidationError):

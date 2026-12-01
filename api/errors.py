@@ -9,7 +9,14 @@ from core.errors import (
     CoreProcessingError,
     CoreValidationError,
     MaterialArchiveUnavailableError,
+    MaterialSyncBusyError,
+    MaterialRegistryNetworkError,
+    MaterialRegistryTimeoutError,
+    MaterialRegistryPackageError,
     NativeMaterialSelectionError,
+    PreviewCacheStorageError,
+    TemplateLayoutError,
+    TemplateMaterialMappingError,
     TemplateSlotCapacityError,
 )
 from core.material_dynamic_solver import (
@@ -60,6 +67,19 @@ def to_http_exception(exc: Exception, context: str) -> HTTPException:
     """
     if isinstance(exc, HTTPException):
         return exc
+    if isinstance(exc, PreviewCacheStorageError):
+        return HTTPException(status_code=507, detail={
+            "code": exc.error_type,
+            "message": exc.detail,
+            "field": exc.field,
+            "requested_bytes": exc.requested_bytes,
+            "free_bytes": exc.free_bytes,
+        })
+    if isinstance(exc, TemplateLayoutError):
+        return HTTPException(
+            status_code=422,
+            detail={"code": exc.error_type, "message": exc.detail, **exc.layout},
+        )
     if isinstance(exc, TemplateSlotCapacityError):
         return HTTPException(
             status_code=422,
@@ -68,6 +88,18 @@ def to_http_exception(exc: Exception, context: str) -> HTTPException:
                 "message": exc.detail,
                 "required_slots": exc.required_slots,
                 "available_slots": exc.available_slots,
+            },
+        )
+    if isinstance(exc, TemplateMaterialMappingError):
+        return HTTPException(
+            status_code=422,
+            detail={
+                "code": exc.error_type,
+                "message": exc.detail,
+                "field": exc.field,
+                "material_count": exc.material_count,
+                "value_count": exc.value_count,
+                "mapping_mode": exc.mapping_mode,
             },
         )
     if isinstance(exc, NativeMaterialSelectionError):
@@ -124,6 +156,11 @@ def to_http_exception(exc: Exception, context: str) -> HTTPException:
             status_code=WORKSHOP_BACKEND_STATUS_BY_CODE.get(exc.code, 422),
             detail={"code": exc.code, "message": str(exc)},
         )
+    if isinstance(exc, (MaterialSyncBusyError, MaterialRegistryNetworkError, MaterialRegistryPackageError)):
+        status = (409 if isinstance(exc, MaterialSyncBusyError) else
+                  504 if isinstance(exc, MaterialRegistryTimeoutError) else
+                  502 if isinstance(exc, MaterialRegistryNetworkError) else 422)
+        return HTTPException(status_code=status, detail={"code": exc.error_type, "message": exc.detail})
     if isinstance(exc, MaterialArchiveUnavailableError):
         return HTTPException(status_code=422, detail={"code": exc.error_type, "message": exc.detail})
     if isinstance(exc, CoreValidationError):
